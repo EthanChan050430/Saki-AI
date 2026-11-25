@@ -64,6 +64,7 @@ export const ChatMessageItem = memo(function ChatMessageItem({
   MessageContent,
   ToolObservation,
   MusicFileCard,
+  VideoFileCard,
 }) {
   const messagePressRef = useRef(null);
   useEffect(() => () => clearTimeout(messagePressRef.current?.timer), []);
@@ -365,7 +366,7 @@ export const ChatMessageItem = memo(function ChatMessageItem({
                               onOpenSettings={onOpenSettings}
                             />
                           )}
-                          renderOutput={(part) => <ToolObservation action={part.data} observation={part.observation} />}
+                          renderOutput={(part) => <ToolObservation action={part.data} observation={part.observation} backendUrl={backendUrl} />}
                           onViewChanges={(data) => {
                             setDiffModalFile(data);
                             setIsDiffModalOpen(true);
@@ -455,6 +456,13 @@ export const ChatMessageItem = memo(function ChatMessageItem({
                                 <MusicFileCard
                                   key={`${file.filePath || file.name || 'generated'}-${fileIdx}`}
                                   file={file}
+                                  onDownload={handleGeneratedFileDownload}
+                                />
+                              ) : (file.kind === 'generated-video' || /\.(mp4|webm|mov|m4v)$/i.test(file.name || file.filePath || '')) && VideoFileCard ? (
+                                <VideoFileCard
+                                  key={`${file.filePath || file.name || 'generated'}-${fileIdx}`}
+                                  file={file}
+                                  backendUrl={backendUrl}
                                   onDownload={handleGeneratedFileDownload}
                                 />
                               ) : (

@@ -2,12 +2,28 @@
 
 const tags = ['<toolcall>', '<tool_call>', '</toolcall>', '</tool_call>'];
 const searchCall = /^\s*search\s*\(\s*query\s*[:=]\s*<arg_value>([^<]{1,1200})<\/arg_value>\s*\)/i;
+const DSML_TAG = '<\\/?\\s*(?:\\||｜|\\s)*DSML(?:\\||｜|\\s)*(?:function_calls|calls|invoke|parameter)(?:\\s+[^>]*)?>';
+const DSML_OPEN_RE = /^<\s*(?:\||｜|\s)*DSML(?:\||｜|\s)*(function_calls|calls|invoke)(?:\s+[^>]*)?>$/i;
+const DSML_PARTIAL_TAIL_RE = /<\s*\/?\s*(?:tool_?c[^\s>]*|(?:\||｜|\s)*(?:\||｜)(?:\s|\||｜)*(?:d(?:s(?:m(?:l.*)?)?)?)?)$/i;
 
-// Some providers put their search protocol in the text channel. Keep that
-// protocol out of streamed dialogue and recover only explicit search requests.
+function findDsmlBlockEnd(text, fromIndex, tagName) {
+    const closePattern = new RegExp(
+        `<\\/\\s*(?:\\||｜|\\s)*DSML(?:\\||｜|\\s)*${tagName}\\s*>`,
+        'ig'
+    );
+    closePattern.lastIndex = fromIndex;
+    const match = closePattern.exec(text);
+    return match ? closePattern.lastIndex : text.length;
+}
+
+// Some providers put their search or DSML tool protocol in the text channel.
+// Keep that protocol out of streamed dialogue and recover explicit search requests.
 function parseModelToolMarkup(text, streaming = false) {
     if (!text.includes('<')) return { text, searches: [] };
-    const tokens = /^[ \t]*(\x60{3,}|~{3,})[^\n]*(?:\n|$)|(\x60+)|<think>|<\/?tool_?call>/gim;
+    const tokens = new RegExp(
+        `^[ \\t]*(\`{3,}|~{3,})[^\\n]*(?:\\n|$)|(\`+)|<think>|<\\/?tool_?call>|${DSML_TAG}`,
+        'gim'
+    );
     const boundary = /<\/?tool_?call>/ig;
     const searches = [];
     let visible = '';
@@ -51,7 +67,14 @@ function parseModelToolMarkup(text, streaming = false) {
         }
         visible += text.slice(cursor, match.index);
         cursor = tokens.lastIndex;
-        if (match[0].startsWith('</')) continue;
+
+        const dsmlOpen = DSML_OPEN_RE.exec(match[0]);
+        if (dsmlOpen) {
+            cursor = findDsmlBlockEnd(text, cursor, dsmlOpen[1]);
+            tokens.lastIndex = cursor;
+            continue;
+        }
+        if (match[0].startsWith('</') || /^<\s*(?:\||｜|\s)*DSML/i.test(match[0])) continue;
 
         const call = searchCall.exec(text.slice(cursor));
         if (call) {
@@ -68,17 +91,24 @@ function parseModelToolMarkup(text, streaming = false) {
     let tail = text.slice(cursor);
     if (!codeAtEnd) {
         const start = tail.lastIndexOf('<');
-        const suffix = start >= 0 ? tail.slice(start).toLowerCase() : '';
-        if (suffix && (streaming || /^<\/?tool_?c/.test(suffix)) && tags.some(tag => tag.startsWith(suffix))) tail = tail.slice(0, start);
+        const suffix = start >= 0 ? tail.slice(start) : '';
+        const lowerSuffix = suffix.toLowerCase();
+        if (suffix && (streaming || /^<\/?tool_?c/.test(lowerSuffix) || DSML_PARTIAL_TAIL_RE.test(suffix))
+            && (tags.some(tag => tag.startsWith(lowerSuffix)) || DSML_PARTIAL_TAIL_RE.test(suffix))) {
+            tail = tail.slice(0, start);
+        }
     }
     return { text: visible + tail, searches };
 }
 
 function cleanSavedToolMarkup(messages) {
     const clean = content => {
-        if (typeof content !== 'string' || !/<tool_?call>/i.test(content)) return content;
+        if (typeof content !== 'string') return content;
+        const hasToolTag = /<tool_?call>/i.test(content);
+        const hasDsmlTag = /<\s*(?:\||｜|\s)*DSML/i.test(content);
+        if (!hasToolTag && !hasDsmlTag) return content;
         const parsed = parseModelToolMarkup(content);
-        return parsed.searches.length ? parsed.text.trimEnd() : content;
+        return (parsed.searches.length || hasDsmlTag) ? parsed.text.trimEnd() : content;
     };
     return messages.map(message => message?.role === 'assistant' ? {
         ...message,

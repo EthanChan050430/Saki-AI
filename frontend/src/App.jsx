@@ -1063,6 +1063,14 @@ function App() {
       mcpServices: [],
       drawingModel: '',
       drawingProvider: '',
+      videoProvider: 'none',
+      customVideoUrl: '',
+      customVideoModel: '',
+      customVideoKey: '',
+      customVideoProtocol: 'auto',
+      customVideoRouterKey: '',
+      customVideoDuration: 5,
+      customVideoAspectRatio: '16:9',
       musicEnabled: true,
       autoTtsEnabled: true,
       offlineReflectionEnabled: false,
@@ -1097,6 +1105,22 @@ function App() {
       }
       if (parsed.musicEnabled === undefined) {
         parsed.musicEnabled = defaultConfig.musicEnabled;
+        migrated = true;
+      }
+      if (parsed.videoProvider === undefined) {
+        parsed.videoProvider = defaultConfig.videoProvider;
+        migrated = true;
+      }
+      if (parsed.customVideoProtocol === undefined) {
+        parsed.customVideoProtocol = defaultConfig.customVideoProtocol;
+        migrated = true;
+      }
+      if (parsed.customVideoDuration === undefined) {
+        parsed.customVideoDuration = defaultConfig.customVideoDuration;
+        migrated = true;
+      }
+      if (parsed.customVideoAspectRatio === undefined) {
+        parsed.customVideoAspectRatio = defaultConfig.customVideoAspectRatio;
         migrated = true;
       }
       if (parsed.autoTtsEnabled === undefined) {

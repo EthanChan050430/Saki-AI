@@ -27,6 +27,7 @@ const BUILTIN_TOOLS = [
     ['updateTodo', ['json'], 'For complex multi-step work only. Pass a JSON object with title and items; each item has id, text, status (pending, in_progress, completed).', 'json'],
     ['respond', ['text'], 'Finish with a reply in the user\'s language. Report unfinished work and verification accurately.', 'text'],
     ['draw', ['prompt', 'width', 'height'], 'Generate an image only when the user requests image creation.', 'prompt', 'drawing'],
+    ['generateVideo', ['prompt', 'duration', 'aspectRatio', 'resolution'], 'Generate a video clip only when the user explicitly requests video creation. Optional duration (seconds), aspectRatio (e.g. 16:9, 9:16), and resolution (e.g. 720p, 1080p).', 'prompt', 'video'],
     ['composeMusic', ['prompt', 'bars'], 'Create instrumental MIDI only when the user requests music.', 'prompt', 'music'],
     ['manage_hosted_tasks', ['action', 'jsonConfigOrId'], 'Manage scheduled tasks: list, add, delete. For add pass JSON with task, scheduleType (once/daily/weekly/monthly), time, desc. For delete pass the task ID.'],
     ['listSkills', [], 'List installed enabled skills.'],
@@ -43,8 +44,8 @@ const BUILTIN_TOOLS = [
     ['saveMemory', ['name', 'content'], 'Save durable user preferences or project constraints.', 'content', 'memory'],
 ];
 
-function createToolRegistry({ drawingEnabled = false, musicEnabled = true, memoryEnabled = false, mcpTools = [] } = {}) {
-    const enabled = { drawing: drawingEnabled, music: musicEnabled, memory: memoryEnabled };
+function createToolRegistry({ drawingEnabled = false, videoEnabled = false, musicEnabled = true, memoryEnabled = false, mcpTools = [] } = {}) {
+    const enabled = { drawing: drawingEnabled, video: videoEnabled, music: musicEnabled, memory: memoryEnabled };
     const registry = new Map();
     for (const [name, params, description, bodyParam, feature] of BUILTIN_TOOLS) {
         if (feature && !enabled[feature]) continue;
@@ -167,11 +168,58 @@ function splitArguments(raw, decode = true) {
     return args;
 }
 
+function parseTagAttributes(raw = '') {
+    const attrs = Object.create(null);
+    for (const attr of String(raw || '').matchAll(/([\w-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/g)) {
+        attrs[attr[1]] = attr[2] ?? attr[3] ?? attr[4];
+    }
+    return attrs;
+}
+
+function parseDsmlCalls(text, registry, ignoredRanges, callRanges) {
+    if (!/DSML/i.test(text)) return [];
+    const invokeRe = /<\s*(?:\||｜|\s)*DSML(?:\||｜|\s)*invoke\b([^>]*)>([\s\S]*?)<\/\s*(?:\||｜|\s)*DSML(?:\||｜|\s)*invoke\s*>/gi;
+    const paramRe = /<\s*(?:\||｜|\s)*DSML(?:\||｜|\s)*parameter\b([^>]*)>([\s\S]*?)<\/\s*(?:\||｜|\s)*DSML(?:\||｜|\s)*parameter\s*>/gi;
+    const results = [];
+    let match;
+    while ((match = invokeRe.exec(text))) {
+        const start = match.index;
+        const end = invokeRe.lastIndex;
+        if (ignoredRanges.some(([from, to]) => start >= from && start < to)) continue;
+        if (callRanges.some(([from, to]) => start >= from && end <= to)) continue;
+        const attrs = parseTagAttributes(match[1]);
+        const tool = registry.get(String(attrs.name || '').toLowerCase());
+        if (!tool) continue;
+
+        const body = match[2] || '';
+        const values = Object.create(null);
+        paramRe.lastIndex = 0;
+        let paramMatch;
+        while ((paramMatch = paramRe.exec(body))) {
+            const pAttrs = parseTagAttributes(paramMatch[1]);
+            const pName = String(pAttrs.name || '').trim();
+            if (!pName) continue;
+            let val = paramMatch[2];
+            if (tool.mcp && pAttrs.string === 'false') {
+                try { val = JSON.parse(val); } catch { /* Keep raw string for parseMcpArguments. */ }
+            }
+            values[pName] = val;
+        }
+        const parsedArgs = tool.mcp
+            ? [JSON.stringify(values)]
+            : tool.params.map(param => (Object.hasOwn(values, param) ? String(values[param]) : ''));
+        callRanges.push([start, end]);
+        results.push({ name: tool.name, rawArgs: body, parsedArgs, end });
+    }
+    return results;
+}
+
 function parseToolCalls(response, registry) {
     // A quoted example in prose, reasoning, or a Markdown code block is not an action.
     const text = String(response || '');
     const calls = [];
     const callRanges = [];
+    const ignoredRanges = [];
     const startPattern = /(?:(?:Tool|工具)[:：]\s*([\w.:-]+)\s*\(|^\s*([\w.:-]+)\s*\(|<([\w.:-]+)(?:\s+([^>]*))?>)|(^[ \t]*(?:`{3,}|~{3,})[^\n]*)/gmi;
     let match;
     while ((match = startPattern.exec(text))) {
@@ -181,11 +229,13 @@ function parseToolCalls(response, registry) {
             closing.lastIndex = startPattern.lastIndex;
             const end = closing.exec(text);
             startPattern.lastIndex = end ? closing.lastIndex : text.length;
+            ignoredRanges.push([match.index, startPattern.lastIndex]);
             continue;
         }
         if (match[3]?.toLowerCase() === 'think') {
             const end = text.toLowerCase().indexOf('</think>', startPattern.lastIndex);
             startPattern.lastIndex = end < 0 ? text.length : end + '</think>'.length;
+            ignoredRanges.push([match.index, startPattern.lastIndex]);
             continue;
         }
         const lineStart = text.lastIndexOf('\n', match.index - 1) + 1;
@@ -250,7 +300,10 @@ function parseToolCalls(response, registry) {
             calls.push({ name: tool.name, rawArgs, parsedArgs: [], error: error.message, end: startPattern.lastIndex });
         }
     }
-    if (!registry.has('search')) return calls;
+    for (const dsmlCall of parseDsmlCalls(text, registry, ignoredRanges, callRanges)) {
+        calls.push(dsmlCall);
+    }
+    if (!registry.has('search')) return calls.sort((a, b) => a.end - b.end);
     const taggedSearches = parseModelToolMarkup(text).searches;
     const queries = new Set(calls.filter(call => call.name === 'search').map(call => call.parsedArgs[0]));
     for (const { query, start, end } of taggedSearches) {

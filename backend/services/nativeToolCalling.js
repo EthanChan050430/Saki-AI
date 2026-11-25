@@ -11,7 +11,7 @@ function sanitizeProviderToolName(name, usedNames) {
 }
 
 // `content` is intentionally required: writeFile/respond must not be called empty.
-const OPTIONAL_PARAMS = new Set(['startLine', 'endLine', 'chunkLines', 'timeoutSeconds', 'limit', 'offset', 'includeIgnored', 'expectedHash', 'occurrence', 'width', 'height', 'bars']);
+const OPTIONAL_PARAMS = new Set(['startLine', 'endLine', 'chunkLines', 'timeoutSeconds', 'limit', 'offset', 'includeIgnored', 'expectedHash', 'occurrence', 'width', 'height', 'bars', 'duration', 'aspectRatio', 'resolution']);
 
 function nativeToolsFromRegistry(registry) {
     const used = new Set();

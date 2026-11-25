@@ -11,6 +11,10 @@ const IMAGE_MEASURE_RE = /^(?:请|麻烦|帮我|帮忙|给我|能否|可以)?\s*
 // Diagrams and tables are text work, not drawing-model work.
 const IMAGE_EXCLUDE_RE = /(?:流程图|架构图|思维导图|示意图|路线图|图表|表格|diagram|flowchart|flow chart|chart|graph|mermaid|table)/iu;
 
+const VIDEO_NOUN_RE = /(?:视频|短片|动画视频|影片|video|clip|movie)/iu;
+const VIDEO_LEAD_VERB_RE = /^(?:请|麻烦|帮我|帮忙|给我|能否|可以|please)?\s*(?:生成|制作|创作|拍摄|做|generate|create|make|render)/iu;
+const VIDEO_EXCLUDE_RE = /(?:脚本|文案|大纲|标题|总结|概括|分析|转写|字幕|通话|会议|代码|script|outline|summary|summarize|analyze|transcribe|caption|call)/iu;
+
 const VERIFY_RE = /(?:核实|查证|辟谣|事实核查|真伪|真假|是真是假|真还是假|真实性|是真的吗|是真的么|是不是真的|真的假的|属实吗|可不可信|可信吗|靠谱吗|谣言|fact[- ]?check|verify (?:this|the|that) ?(?:claim|story|news)?|debunk|is (?:it|this) (?:true|real|fake))/iu;
 const VERIFY_OBJECT_RE = /(?:验证|确认)(?:一下|下)?(?:这|那)?(?:条|个|则)?(?:消息|新闻|说法|传闻|信息|内容|报道|来源)/iu;
 
@@ -49,6 +53,14 @@ function isImageRequest(text = '') {
     return false;
 }
 
+function isVideoRequest(text = '') {
+    const raw = String(text || '').trim();
+    if (!raw || VIDEO_EXCLUDE_RE.test(raw)) return false;
+    if (/^(?:\/video|\/vid)\b/iu.test(raw)) return true;
+    if (/^请生成视频[:：]/u.test(raw)) return true;
+    return VIDEO_LEAD_VERB_RE.test(raw) && VIDEO_NOUN_RE.test(raw);
+}
+
 function isVerificationRequest(text = '') {
     const raw = String(text || '').trim();
     return Boolean(raw) && (VERIFY_RE.test(raw) || VERIFY_OBJECT_RE.test(raw));
@@ -70,6 +82,14 @@ function extractImagePrompt(text = '') {
         .trim();
 }
 
+function extractVideoPrompt(text = '') {
+    return String(text || '')
+        .replace(/^\s*\/video\b\s*/iu, '')
+        .replace(/^\s*\/vid\b\s*/iu, '')
+        .replace(/^\s*请生成视频[:：]\s*/u, '')
+        .trim();
+}
+
 function extractClaim(text = '') {
     let claim = String(text || '').trim();
     claim = claim.replace(/^(?:请|麻烦|帮我|帮忙|能不能|能否|可以)?\s*(?:帮我)?\s*(?:核实|查证|验证|确认)(?:一下|下)?[：:，,、\s]*/u, '');
@@ -88,6 +108,9 @@ function extractClaim(text = '') {
 function detectChatModeIntent(message = '') {
     const text = String(message || '').trim();
     if (!text) return { kind: 'none' };
+    if (isVideoRequest(text)) {
+        return { kind: 'video', prompt: extractVideoPrompt(text) || text };
+    }
     if (isImageRequest(text)) {
         return { kind: 'image', prompt: extractImagePrompt(text) || text };
     }
@@ -123,9 +146,11 @@ module.exports = {
     detectChatModeIntent,
     selectChatHistory,
     isImageRequest,
+    isVideoRequest,
     isVerificationRequest,
     isSearchRequest,
     extractImagePrompt,
+    extractVideoPrompt,
     extractClaim,
     messageText,
 };

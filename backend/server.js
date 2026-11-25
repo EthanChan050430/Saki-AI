@@ -98,6 +98,12 @@ const {
     resolveDrawDimensions,
 } = require('./services/imageUtils');
 const {
+    classifyCustomVideoModels,
+    generateVideoWithConfiguredProvider,
+    isVideoGenerationEnabled,
+    normalizeCustomVideoBaseUrl,
+} = require('./services/videoGeneration');
+const {
     extractCustomApiModels,
     normalizeCustomApiBaseUrl,
     normalizeCustomChatCompletionsUrl,
@@ -2672,6 +2678,14 @@ function getDefaultGlobalConfig() {
         customDrawingUrl: '',
         customDrawingModel: '',
         customDrawingKey: '',
+        videoProvider: 'none',
+        customVideoUrl: '',
+        customVideoModel: '',
+        customVideoKey: '',
+        customVideoProtocol: 'auto',
+        customVideoRouterKey: '',
+        customVideoDuration: 5,
+        customVideoAspectRatio: '16:9',
         chatBackgroundImage: '/assets/background.png',
         userAvatar: '/assets/head_user.png',
         aiAvatar: '',
@@ -2731,6 +2745,14 @@ async function ensureGlobalConfigFile() {
         customDrawingUrl: defaults.customDrawingUrl,
         customDrawingModel: defaults.customDrawingModel,
         customDrawingKey: defaults.customDrawingKey,
+        videoProvider: defaults.videoProvider,
+        customVideoUrl: defaults.customVideoUrl,
+        customVideoModel: defaults.customVideoModel,
+        customVideoKey: defaults.customVideoKey,
+        customVideoProtocol: defaults.customVideoProtocol,
+        customVideoRouterKey: defaults.customVideoRouterKey,
+        customVideoDuration: defaults.customVideoDuration,
+        customVideoAspectRatio: defaults.customVideoAspectRatio,
         systemPrompt: defaults.systemPrompt,
         copilotToken: defaults.copilotToken,
         ttsProvider: defaults.ttsProvider,
@@ -4937,6 +4959,10 @@ app.get('/api/files/download', async (req, res) => {
             return res.status(400).json({ error: 'Only files can be downloaded' });
         }
 
+        if (String(req.query.inline || '') === '1' && /\.(mp4|webm|mov|m4v|png|jpe?g|webp|gif|mp3|wav|ogg|m4a)$/i.test(filePath)) {
+            return res.sendFile(filePath);
+        }
+
         res.download(filePath);
     } catch (err) {
         res.status(500).json({ error: err.message });
@@ -5465,6 +5491,100 @@ app.post('/api/drawing/status', async (req, res) => {
             endpoint: customDrawingUrl || '',
             error: e.response?.data?.error?.message || e.message,
         });
+    }
+});
+
+app.post('/api/video/status', async (req, res) => {
+    const storedConfig = await readGlobalConfig().catch(() => ({}));
+    const mergedBody = mergeRedactedSecrets(req.body || {}, storedConfig);
+    const {
+        provider = 'custom',
+        customVideoUrl = '',
+        customVideoKey = '',
+        customVideoModel = '',
+    } = mergedBody;
+
+    try {
+        if (!provider || provider === 'none') {
+            return res.json({
+                connected: false,
+                provider: provider || 'none',
+                model: customVideoModel || '',
+                error: '视频生成功能未启用',
+            });
+        }
+
+        const apiKey = String(customVideoKey || '').trim();
+        const rawBaseUrl = String(customVideoUrl || '').trim();
+        if (!rawBaseUrl || !apiKey) {
+            return res.json({
+                connected: false,
+                provider,
+                model: String(customVideoModel || '').trim(),
+                endpoint: rawBaseUrl || '',
+                error: '请先填写自定义视频 API 的 Base URL 和 API Key',
+            });
+        }
+
+        const normalizedBaseUrl = normalizeCustomVideoBaseUrl(rawBaseUrl);
+        const response = await axios.get(`${normalizedBaseUrl}/models`, {
+            headers: {
+                Authorization: `Bearer ${apiKey}`,
+                'Content-Type': 'application/json',
+            },
+            timeout: 10000,
+        });
+
+        const { models, videoModels } = classifyCustomVideoModels(response.data || {});
+        return res.json({
+            connected: true,
+            provider,
+            model: String(customVideoModel || '').trim(),
+            endpoint: normalizedBaseUrl,
+            models,
+            videoModels,
+            modelCount: models.length,
+            error: null,
+        });
+    } catch (e) {
+        return res.json({
+            connected: false,
+            provider,
+            model: String(customVideoModel || '').trim(),
+            endpoint: customVideoUrl || '',
+            error: e.response?.data?.error?.message || e.message,
+        });
+    }
+});
+
+app.post('/api/video/generate', async (req, res) => {
+    try {
+        const storedConfig = await readGlobalConfig().catch(() => ({}));
+        const incomingConfig = req.body?.config && typeof req.body.config === 'object' ? req.body.config : {};
+        const mergedConfig = mergeRedactedSecrets({ ...storedConfig, ...incomingConfig }, storedConfig);
+        if (req.body?.model && !mergedConfig.customVideoModel) {
+            mergedConfig.customVideoModel = String(req.body.model).trim();
+        }
+        const prompt = String(req.body?.prompt || '').trim();
+        const result = await generateVideoWithConfiguredProvider({
+            prompt: req.body?.model ? `${prompt} {model:${String(req.body.model).trim()}}` : prompt,
+            config: mergedConfig,
+            referenceImages: Array.isArray(req.body?.referenceImages) ? req.body.referenceImages : [],
+            chatId: req.body?.chatId || 'api',
+            assistantMsgId: req.body?.assistantMsgId || `vid_${Date.now()}`,
+            requestedDuration: req.body?.duration,
+            requestedAspectRatio: req.body?.aspectRatio || req.body?.aspect_ratio || '',
+            requestedResolution: req.body?.resolution || '',
+            reportsDir: REPORTS_DIR,
+            buildDownloadableFile,
+            logLabel: 'VideoAPI',
+        });
+        if (result.error) {
+            return res.status(400).json({ success: false, ...result });
+        }
+        return res.json({ success: true, ...result });
+    } catch (error) {
+        return res.status(500).json({ success: false, error: error.message });
     }
 });
 
@@ -9668,6 +9788,7 @@ async function runAgentLoopInWorkspace(res, { message, history, context, provide
     const toolRegistry = createToolRegistry({
         searchEnabled,
         drawingEnabled: config?.drawingProvider !== 'none' && Boolean(config?.drawingProvider || config?.drawingModel || config?.customDrawingModel),
+        videoEnabled: isVideoGenerationEnabled(config),
         musicEnabled,
         memoryEnabled: shouldUseMemory,
         mcpTools,
@@ -10661,6 +10782,23 @@ ${partialAssistantText || '(empty partial output)'}`;
                         });
                         observation = drawResult.observation;
                         generatedFile = drawResult.generatedFile;
+                    } else if (toolName === 'generatevideo') {
+                        const prompt = args[0];
+                        const videoResult = await generateVideoWithConfiguredProvider({
+                            prompt,
+                            config,
+                            referenceImages: imageBase64s,
+                            chatId,
+                            assistantMsgId,
+                            requestedDuration: args[1],
+                            requestedAspectRatio: args[2],
+                            requestedResolution: args[3],
+                            reportsDir: REPORTS_DIR,
+                            buildDownloadableFile,
+                            logLabel: 'Agent',
+                        });
+                        observation = videoResult.observation;
+                        generatedFile = videoResult.generatedFile;
                     } else if (toolName === 'composemusic') {
                         const musicPrompt = String(args[0] || '').trim();
                         const requestedBars = args[1];
@@ -11928,6 +12066,32 @@ async function prepareChatCapabilities({ message, config, chatId, assistantMsgId
                 }
             } catch (error) {
                 extraSections.push(`## Image generation failed\n${error.message}. Tell the user briefly what failed.`);
+            }
+        }
+    } else if (intent.kind === 'video') {
+        const videoAvailable = isVideoGenerationEnabled(config);
+        if (!videoAvailable) {
+            extraSections.push('## Video generation unavailable\nNo video generation API is configured. Tell the user how to enable Custom Video API in Settings; never pretend a video was created.');
+        } else {
+            try {
+                const videoResult = await generateVideoWithConfiguredProvider({
+                    prompt: intent.prompt,
+                    config,
+                    chatId,
+                    assistantMsgId,
+                    reportsDir: REPORTS_DIR,
+                    buildDownloadableFile,
+                    logLabel: 'Chat',
+                });
+                if (videoResult.generatedFile?.downloadUrl) {
+                    generatedFiles.push(videoResult.generatedFile);
+                    sendEvent({ generatedFile: videoResult.generatedFile });
+                    extraSections.push(`## Video generation\nA video matching "${String(intent.prompt).slice(0, 300)}" was generated and attached to your reply. Reply naturally about it; never output tool names, fake URLs, or pretend a different video was created.`);
+                } else {
+                    extraSections.push(`## Video generation failed\n${videoResult.error || videoResult.observation || 'The video provider returned no video.'} Tell the user briefly what failed; never pretend a video was created.`);
+                }
+            } catch (error) {
+                extraSections.push(`## Video generation failed\n${error.message}. Tell the user briefly what failed.`);
             }
         }
     } else if (intent.kind === 'verify') {

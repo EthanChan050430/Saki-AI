@@ -22,7 +22,7 @@ let engineState = {
 let initPromise = null;
 let cancelInit = null;
 const SOURCE_KEY = 'saki:tts-download-source:v2';
-const SOURCE_NAMES = ['auto', 'server', 'github', 'google', 'onedrive', 'pan123'];
+const SOURCE_NAMES = ['auto', 'server', 'github', 'githubMirror', 'google', 'onedrive', 'pan123'];
 let downloadSource = 'auto';
 try {
   const saved = globalThis.localStorage?.getItem(SOURCE_KEY);
@@ -100,7 +100,7 @@ export function initLocalTts(file) {
   });
 
   try {
-    worker = new Worker('/tts-wasm/saki-tts.worker.js?v=4');
+    worker = new Worker('/tts-wasm/saki-tts.worker.js?v=5');
   } catch (err) {
     const msg = err?.message || '无法启动语音 Web Worker';
     updateState({ status: STATUS_ERROR, error: msg, progressText: msg });

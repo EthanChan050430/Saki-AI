@@ -31,6 +31,26 @@ it('cleans historical assistant dialogue without editing user quotes or tool act
     assert.equal(savedAssistant.parts[1], action);
     assert.match(assistant.parts[0].content, /<toolcall>/);
 });
+
+it('parses and strips DeepSeek DSML tool markup across pipe variants', () => {
+    const tools = createToolRegistry();
+    const dsml = '< | | DSML | | calls> < | | DSML | | invoke name="readFile"> < | | DSML | | parameter name="path" string="true">D:\\Saki-AI\\backend\\services\\videoGeneration.js</ | | DSML | | parameter> </ | | DSML | | invoke> </ | | DSML | | calls>';
+    const fullWidth = '我先看看代码。<｜DSML｜function_calls><｜DSML｜invoke name="listDir"><｜DSML｜parameter name="path" string="true">.</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜function_calls>';
+
+    assert.deepEqual(parseToolCalls(dsml, tools).map(call => [call.name, call.parsedArgs[0]]), [
+        ['readFile', 'D:\\Saki-AI\\backend\\services\\videoGeneration.js'],
+    ]);
+    assert.deepEqual(parseToolCalls(fullWidth, tools).map(call => [call.name, call.parsedArgs[0]]), [
+        ['listDir', '.'],
+    ]);
+    assert.equal(parseModelToolMarkup(dsml).text.trim(), '');
+    assert.equal(parseModelToolMarkup(fullWidth).text, '我先看看代码。');
+    assert.equal(parseModelToolMarkup('说明：< | | DSML | | calls', true).text, '说明：');
+    assert.deepEqual(parseToolCalls('```\n' + dsml + '\n```', tools), []);
+
+    const [cleaned] = cleanSavedToolMarkup([{ role: 'assistant', content: '结果：' + dsml }]);
+    assert.equal(cleaned.content, '结果：');
+});
 const { compactLoopMessages } = require('../services/agentContext.js');
 const {
     nativeToolsFromRegistry,

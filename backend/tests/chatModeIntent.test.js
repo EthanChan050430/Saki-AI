@@ -7,7 +7,19 @@ const {
     selectChatHistory,
     extractClaim,
     extractImagePrompt,
+    extractVideoPrompt,
 } = require('../services/chatModeIntent');
+
+test('detects video generation and ignores video scripts/summaries/calls', () => {
+    assert.equal(detectChatModeIntent('/video a cat surfing at sunset').kind, 'video');
+    assert.equal(detectChatModeIntent('请生成视频：一只小猫在海边冲浪').kind, 'video');
+    assert.equal(detectChatModeIntent('帮我生成一段樱花飘落的视频').kind, 'video');
+    assert.equal(extractVideoPrompt('/video 赛博朋克夜景'), '赛博朋克夜景');
+    assert.equal(extractVideoPrompt('请生成视频：海浪拍打礁石'), '海浪拍打礁石');
+    assert.equal(detectChatModeIntent('帮我写一个视频脚本').kind === 'video', false);
+    assert.equal(detectChatModeIntent('总结一下这个视频的内容').kind === 'video', false);
+    assert.equal(detectChatModeIntent('视频通话怎么开').kind === 'video', false);
+});
 
 test('detects image generation in common Chinese and English phrasings', () => {
     assert.equal(detectChatModeIntent('请生成图片：一只在月光下的猫').kind, 'image');

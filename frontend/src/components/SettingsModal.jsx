@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
-import { X, Cpu, Terminal, Shield, ExternalLink, RefreshCw, CheckCircle2, Search, Image, ChevronDown, UserCircle, Palette, Plus, Globe, Bot, Volume2, Mic, Music2, Trash2, Brain, Lock, Eye, EyeOff } from 'lucide-react';
+import { X, Cpu, Terminal, Shield, ExternalLink, RefreshCw, CheckCircle2, Search, Image, Video, ChevronDown, UserCircle, Palette, Plus, Globe, Bot, Volume2, Mic, Music2, Trash2, Brain, Lock, Eye, EyeOff } from 'lucide-react';
 import { motion } from 'framer-motion';
 import ImageCropperModal from './ImageCropperModal';
 import botAvatar from '../head.png';
@@ -77,6 +77,12 @@ export default function SettingsModal({
   const drawingModelsRequestRef = useRef(0);
   const customDrawingConfigRef = useRef(config);
   customDrawingConfigRef.current = config;
+  const [customVideoModels, setCustomVideoModels] = useState([]);
+  const [customVideoModelsLoading, setCustomVideoModelsLoading] = useState(false);
+  const [customVideoModelsError, setCustomVideoModelsError] = useState('');
+  const videoModelsRequestRef = useRef(0);
+  const customVideoConfigRef = useRef(config);
+  customVideoConfigRef.current = config;
   const [apiDetectState, setApiDetectState] = useState({
     loading: false,
     error: '',
@@ -483,6 +489,55 @@ export default function SettingsModal({
       drawingModelsRequestRef.current += 1;
     };
   }, [config.drawingProvider, config.customDrawingUrl, config.customDrawingKey]);
+
+  const refreshCustomVideoModels = async () => {
+    const requestId = ++videoModelsRequestRef.current;
+    const customVideoUrl = String(config.customVideoUrl || '').trim();
+    const customVideoKey = String(config.customVideoKey || '').trim();
+    if (!customVideoUrl || !customVideoKey) {
+      setCustomVideoModels([]);
+      setCustomVideoModelsError('');
+      setCustomVideoModelsLoading(false);
+      return;
+    }
+
+    setCustomVideoModelsLoading(true);
+    setCustomVideoModelsError('');
+    try {
+      const response = await fetch(`${BACKEND_URL}/api/video/status`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          provider: 'custom',
+          customVideoUrl,
+          customVideoKey,
+          customVideoModel: customVideoConfigRef.current.customVideoModel || '',
+        }),
+      });
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.error || `HTTP ${response.status}`);
+      if (!result.connected) throw new Error(result.error || getLocalText('获取模型列表失败', 'Failed to load models', 'モデル一覧を取得できませんでした'));
+      if (requestId !== videoModelsRequestRef.current) return;
+      const list = Array.isArray(result.videoModels) && result.videoModels.length > 0
+        ? result.videoModels
+        : (Array.isArray(result.models) ? result.models : []);
+      setCustomVideoModels(list);
+    } catch (error) {
+      if (requestId !== videoModelsRequestRef.current) return;
+      setCustomVideoModelsError(error.message || getLocalText('获取模型列表失败', 'Failed to load models', 'モデル一覧を取得できませんでした'));
+    } finally {
+      if (requestId === videoModelsRequestRef.current) setCustomVideoModelsLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (config.videoProvider !== 'custom') return undefined;
+    const timer = window.setTimeout(refreshCustomVideoModels, 500);
+    return () => {
+      window.clearTimeout(timer);
+      videoModelsRequestRef.current += 1;
+    };
+  }, [config.videoProvider, config.customVideoUrl, config.customVideoKey]);
 
   const refreshSovitsModels = async () => {
     setIsRefreshingModels(true);
@@ -1231,6 +1286,170 @@ export default function SettingsModal({
 
           <section>
             <h4 className="text-sm font-bold text-[var(--text-tertiary)] uppercase tracking-wider mb-4 flex items-center gap-2">
+              <Video size={16} />
+              {t('video_model_settings')}
+            </h4>
+            <div className="bg-[var(--surface-bg-light)] rounded-xl p-4 border space-y-4">
+              <div className="text-xs text-[var(--text-secondary)] mb-2">
+                {t('video_desc')}
+              </div>
+
+              <div className="space-y-4">
+                <div className="flex flex-wrap p-1 bg-[var(--surface-inset)] rounded-lg w-fit max-w-full gap-0.5">
+                  <button
+                    type="button"
+                    onClick={() => setConfig({ ...config, videoProvider: 'none' })}
+                    className={`px-3 py-1.5 text-[11px] font-bold rounded-md transition-all ${(!config.videoProvider || config.videoProvider === 'none') ? 'bg-[var(--surface-bg)] shadow-sm text-[var(--text-secondary)]' : 'text-[var(--text-secondary)] hover:text-[var(--text-dark)]'}`}
+                  >
+                    {t('none')}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfig({ ...config, videoProvider: 'custom' })}
+                    className={`px-3 py-1.5 text-[11px] font-bold rounded-md transition-all ${config.videoProvider === 'custom' ? 'bg-[var(--surface-bg)] shadow-sm text-violet-600' : 'text-[var(--text-secondary)] hover:text-[var(--text-dark)]'}`}
+                  >
+                    {t('custom_video')}
+                  </button>
+                </div>
+
+                {(!config.videoProvider || config.videoProvider === 'none') ? (
+                  <div className="p-3 bg-[var(--surface-bg)] rounded-lg border border-dashed border-[var(--surface-border-subtle)] text-center">
+                    <p className="text-[10px] text-[var(--text-tertiary)] italic">{t('disable_video')}</p>
+                  </div>
+                ) : (
+                  <div className="space-y-3 animate-in fade-in slide-in-from-top-1 duration-200">
+                    <div>
+                      <label className="block text-[10px] font-bold text-[var(--text-tertiary)] uppercase tracking-wider mb-1">{getLocalText('基础地址', 'Base URL', 'ベース URL')}</label>
+                      <input
+                        type="text"
+                        className="w-full border rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-violet-500 outline-none bg-[var(--surface-bg)] font-mono"
+                        placeholder="https://api.openai.com/v1"
+                        value={config.customVideoUrl || ''}
+                        onChange={(e) => setConfig({ ...config, customVideoUrl: e.target.value })}
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[10px] font-bold text-[var(--text-tertiary)] uppercase tracking-wider mb-1">{getLocalText('API 密钥', 'API Key', 'API キー')}</label>
+                      <input
+                        type="password"
+                        className="w-full border rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-violet-500 outline-none bg-[var(--surface-bg)] font-mono"
+                        placeholder="sk-..."
+                        value={config.customVideoKey || ''}
+                        onChange={(e) => setConfig({ ...config, customVideoKey: e.target.value })}
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[10px] font-bold text-[var(--text-tertiary)] uppercase tracking-wider mb-1">{getLocalText('接口协议', 'API Protocol', 'API プロトコル')}</label>
+                      <select
+                        className="w-full border border-[var(--surface-border-subtle)] dark:border-white/10 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-violet-500 outline-none bg-[var(--surface-bg)] dark:bg-[var(--surface-bg-strong)] text-[var(--text-dark)]"
+                        value={config.customVideoProtocol || 'auto'}
+                        onChange={(e) => setConfig({ ...config, customVideoProtocol: e.target.value })}
+                      >
+                        <option value="auto">{getLocalText('自动识别（推荐）', 'Auto-detect (Recommended)', '自動判別（推奨）')}</option>
+                        <option value="openai-videos">{getLocalText('标准视频接口 (/videos/generations)', 'Standard Video (/videos/generations)', '標準動画 API (/videos/generations)')}</option>
+                        <option value="cloudwise-seedance">{getLocalText('Seedance 异步任务 (/aiproducts/video/seedance)', 'Seedance Async (/aiproducts/video/seedance)', 'Seedance 非同期 (/aiproducts/video/seedance)')}</option>
+                        <option value="chat-completions">Chat Completions (/chat/completions)</option>
+                      </select>
+                    </div>
+                    <div>
+                      <div className="flex items-center justify-between mb-1">
+                        <label className="block text-[10px] font-bold text-[var(--text-tertiary)] uppercase tracking-wider">{getLocalText('模型 ID', 'Model ID', 'モデル ID')}</label>
+                        <button type="button" onClick={refreshCustomVideoModels} disabled={customVideoModelsLoading || !config.customVideoUrl || !config.customVideoKey} className="text-[10px] text-[var(--text-secondary)] disabled:opacity-50 flex items-center gap-1">
+                          <RefreshCw size={12} className={customVideoModelsLoading ? 'animate-spin' : ''} />
+                          {getLocalText('刷新模型', 'Refresh models', 'モデルを更新')}
+                        </button>
+                      </div>
+                      <input
+                        type="text"
+                        list="saki-custom-video-models"
+                        className="w-full border border-[var(--surface-border-subtle)] dark:border-white/10 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-violet-500 outline-none bg-[var(--surface-bg)] dark:bg-[var(--surface-bg-strong)] text-[var(--text-dark)] font-mono"
+                        placeholder={getLocalText('输入或选择模型 ID', 'Enter or select a model ID', 'モデル ID を入力または選択')}
+                        value={config.customVideoModel || ''}
+                        onChange={(e) => setConfig({ ...config, customVideoModel: e.target.value })}
+                      />
+                      <datalist id="saki-custom-video-models">
+                        {customVideoModels.map((modelId) => <option key={modelId} value={modelId} />)}
+                      </datalist>
+                      {customVideoModels.length > 0 && (
+                        <select
+                          className="mt-2 w-full border border-[var(--surface-border-subtle)] dark:border-white/10 rounded-lg px-3 py-2 text-xs focus:ring-2 focus:ring-violet-500 outline-none bg-[var(--surface-bg)] dark:bg-[var(--surface-bg-strong)] text-[var(--text-dark)] font-mono"
+                          value={customVideoModels.includes(config.customVideoModel) ? config.customVideoModel : ''}
+                          onChange={(e) => {
+                            if (e.target.value) setConfig({ ...config, customVideoModel: e.target.value });
+                          }}
+                        >
+                          <option value="">{getLocalText(`从已检测列表选择 (${customVideoModels.length})`, `Select from detected (${customVideoModels.length})`, `検出済みから選択 (${customVideoModels.length})`)}</option>
+                          {customVideoModels.map((modelId) => <option key={modelId} value={modelId}>{modelId}</option>)}
+                        </select>
+                      )}
+                      {customVideoModelsError && <p role="alert" className="text-[10px] text-red-500 mt-1">{customVideoModelsError}</p>}
+                    </div>
+                    {(String(config.customVideoModel || '').trim().toLowerCase() === 'auto' || String(config.customVideoRouterKey || '').trim()) && (
+                      <div>
+                        <label className="block text-[10px] font-bold text-[var(--text-tertiary)] uppercase tracking-wider mb-1">
+                          {getLocalText('路由密钥（可选，模型为 auto 时使用）', 'Router Key (Optional for auto routing)', 'ルーターキー（任意・auto 用）')}
+                        </label>
+                        <input
+                          type="password"
+                          className="w-full border rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-violet-500 outline-none bg-[var(--surface-bg)] font-mono"
+                          placeholder={getLocalText('留空则复用上方 API 密钥', 'Leave blank to reuse API Key', '空欄の場合は上の API キーを使用')}
+                          value={config.customVideoRouterKey || ''}
+                          onChange={(e) => setConfig({ ...config, customVideoRouterKey: e.target.value })}
+                        />
+                      </div>
+                    )}
+                    <div className="grid grid-cols-3 gap-3">
+                      <div>
+                        <label className="block text-[10px] font-bold text-[var(--text-tertiary)] uppercase tracking-wider mb-1">{getLocalText('默认时长 (秒)', 'Duration (sec)', '長さ (秒)')}</label>
+                        <select
+                          className="w-full border border-[var(--surface-border-subtle)] dark:border-white/10 rounded-lg px-3 py-2 text-xs focus:ring-2 focus:ring-violet-500 outline-none bg-[var(--surface-bg)] dark:bg-[var(--surface-bg-strong)] text-[var(--text-dark)]"
+                          value={config.customVideoDuration ?? 5}
+                          onChange={(e) => setConfig({ ...config, customVideoDuration: e.target.value ? Number(e.target.value) : '' })}
+                        >
+                          <option value="">{getLocalText('模型默认', 'Model default', 'モデル既定')}</option>
+                          <option value="5">5s</option>
+                          <option value="8">8s</option>
+                          <option value="10">10s</option>
+                        </select>
+                      </div>
+                      <div>
+                        <label className="block text-[10px] font-bold text-[var(--text-tertiary)] uppercase tracking-wider mb-1">{getLocalText('默认画面比例', 'Aspect Ratio', 'アスペクト比')}</label>
+                        <select
+                          className="w-full border border-[var(--surface-border-subtle)] dark:border-white/10 rounded-lg px-3 py-2 text-xs focus:ring-2 focus:ring-violet-500 outline-none bg-[var(--surface-bg)] dark:bg-[var(--surface-bg-strong)] text-[var(--text-dark)]"
+                          value={config.customVideoAspectRatio ?? '16:9'}
+                          onChange={(e) => setConfig({ ...config, customVideoAspectRatio: e.target.value })}
+                        >
+                          <option value="">{getLocalText('模型默认', 'Model default', 'モデル既定')}</option>
+                          <option value="16:9">16:9</option>
+                          <option value="9:16">9:16</option>
+                          <option value="1:1">1:1</option>
+                          <option value="4:3">4:3</option>
+                          <option value="3:4">3:4</option>
+                        </select>
+                      </div>
+                      <div>
+                        <label className="block text-[10px] font-bold text-[var(--text-tertiary)] uppercase tracking-wider mb-1">{getLocalText('默认分辨率', 'Resolution', '解像度')}</label>
+                        <select
+                          className="w-full border border-[var(--surface-border-subtle)] dark:border-white/10 rounded-lg px-3 py-2 text-xs focus:ring-2 focus:ring-violet-500 outline-none bg-[var(--surface-bg)] dark:bg-[var(--surface-bg-strong)] text-[var(--text-dark)]"
+                          value={config.customVideoResolution ?? ''}
+                          onChange={(e) => setConfig({ ...config, customVideoResolution: e.target.value })}
+                        >
+                          <option value="">{getLocalText('模型默认', 'Model default', 'モデル既定')}</option>
+                          <option value="480p">480p</option>
+                          <option value="720p">720p</option>
+                          <option value="1080p">1080p</option>
+                        </select>
+                      </div>
+                    </div>
+                    <p className="text-[10px] text-[var(--text-tertiary)] mt-1">{getLocalText('部分模型（如 MiniMax-H3）必须指定分辨率，未设置时会自动尝试 1080p/720p/480p。', 'Some models (e.g. MiniMax-H3) require a resolution; when unset, Saki auto-tries 1080p/720p/480p.', '一部のモデル（MiniMax-H3 など）は解像度の指定が必須です。未設定の場合は 1080p/720p/480p を自動で試行します。')}</p>
+                  </div>
+                )}
+              </div>
+            </div>
+          </section>
+
+          <section>
+            <h4 className="text-sm font-bold text-[var(--text-tertiary)] uppercase tracking-wider mb-4 flex items-center gap-2">
               <Volume2 size={16} />
               {t('tts_settings')}
             </h4>
@@ -1302,6 +1521,7 @@ export default function SettingsModal({
                         <option value="server">{getLocalText('当前服务器', 'Current server', '現在のサーバー')}</option>
                         <option value="google" disabled={!modelSources.google}>Google Drive</option>
                         <option value="github" disabled={!modelSources.github}>GitHub Releases</option>
+                        <option value="githubMirror" disabled={!modelSources.githubMirror}>{getLocalText('GitHub 镜像', 'GitHub Mirror', 'GitHub ミラー')}</option>
                         <option value="onedrive" disabled={!modelSources.onedrive}>OneDrive</option>
                         <option value="pan123" disabled={!modelSources.pan123}>{getLocalText("123 云盘", "123 Cloud", "123 クラウド")}</option>
                       </select>
@@ -1349,6 +1569,7 @@ export default function SettingsModal({
                         pan123: getLocalText('123 云盘', '123 Cloud', '123 クラウド'),
                         onedrive: 'OneDrive',
                         github: 'GitHub Releases',
+                        githubMirror: getLocalText('GitHub 镜像', 'GitHub Mirror', 'GitHub ミラー'),
                         google: 'Google Drive',
                         server: getLocalText('当前服务器', 'Current server', '現在のサーバー'),
                       }[localTtsStatus.activeSource]}

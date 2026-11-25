@@ -20,6 +20,7 @@ export default function VideoCallModelStatus({ model, localize: l, connected = f
     pan123: l('123 云盘', '123 Cloud', '123 クラウド'),
     onedrive: 'OneDrive',
     github: 'GitHub Releases',
+    githubMirror: l('GitHub 镜像', 'GitHub Mirror', 'GitHub ミラー'),
     google: 'Google Drive',
   }[model.activeSource]
   const progress = !failed && model.downloadProgress

@@ -120,4 +120,7 @@ test('switching the model download source cancels a stalled load and passes the 
   workers[1].onmessage({ data: { type: 'ready' } });
   await second;
   assert.equal(engine.getLocalTtsState().status, 'ready');
+
+  engine.setTtsDownloadSource('githubMirror');
+  assert.equal(engine.getTtsDownloadSource(), 'githubMirror');
 });

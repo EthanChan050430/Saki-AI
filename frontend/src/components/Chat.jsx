@@ -5,7 +5,7 @@ import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { Prism as SyntaxHighlighter } from 'react-syntax-highlighter';
 import { oneLight, oneDark } from 'react-syntax-highlighter/dist/esm/styles/prism';
-import { Plus, Paperclip, ChevronDown, ChevronUp, Bot, User, Terminal, Square, Search, Globe, Server, Download, Activity, Copy, Volume2, RotateCcw, Check, X, FileDiff, Undo2, HardDrive, Brain, Presentation, Mic, MicOff, FileText, Shield, Music2, Play, Pause, Trash2, PencilLine, Sparkles, ListChecks, Cpu, ArrowLeft, Image, ArrowUp, Feather, BookOpen, ArrowUpRight } from 'lucide-react';
+import { Plus, Paperclip, ChevronDown, ChevronUp, Bot, User, Terminal, Square, Search, Globe, Server, Download, Activity, Copy, Volume2, RotateCcw, Check, X, FileDiff, Undo2, HardDrive, Brain, Presentation, Mic, MicOff, FileText, Shield, Music2, Play, Pause, Trash2, PencilLine, Sparkles, ListChecks, Cpu, ArrowLeft, Image, Video, ArrowUp, Feather, BookOpen, ArrowUpRight } from 'lucide-react';
 import WorkspaceSelector from './WorkspaceSelector';
 import MobileControlHub from './MobileControlHub';
 import AgentMessageParts, { ThinkingBlock } from './AgentActivity';
@@ -20,6 +20,8 @@ import ChatMessageItem from './ChatMessageItem';
 import ChatTurnNavigator from './ChatTurnNavigator';
 import CapabilityMentions from './CapabilityMentions';
 import CollapsibleImageGallery, { splitMarkdownImageGroups } from './CollapsibleImageGallery';
+import VideoPlayerCard from './VideoPlayerCard';
+import { extractVideoObservationUrl } from '../utils/videoPlayer';
 
 const CredibilityCheckView = React.lazy(() => import('./CredibilityCheckView'));
 const DeepReadingView = React.lazy(() => import('./DeepReadingView'));
@@ -2975,6 +2977,7 @@ export default function Chat({
               MessageContent={MessageContent}
               ToolObservation={ToolObservation}
               MusicFileCard={MusicFileCard}
+              VideoFileCard={VideoFileCard}
             />
           );
         })}
@@ -4555,9 +4558,20 @@ function MusicFileCard({ file, onDownload }) {
   );
 }
 
-function ToolObservation({ action = {}, observation }) {
+function VideoFileCard({ file, backendUrl = '', onDownload }) {
+  return <VideoPlayerCard file={file} backendUrl={backendUrl} onDownload={onDownload} />;
+}
+
+function ToolObservation({ action = {}, observation, backendUrl = '' }) {
   const { t } = useTranslation();
-  if (String(action.type || '').toLowerCase() === 'diagram') return <Mermaid chart={observation} />;
+  const actionType = String(action.type || '').toLowerCase();
+  if (actionType === 'diagram') return <Mermaid chart={observation} />;
+  if (actionType === 'generatevideo') {
+    const videoUrl = extractVideoObservationUrl(observation);
+    if (videoUrl) {
+      return <VideoPlayerCard src={videoUrl} backendUrl={backendUrl} compact />;
+    }
+  }
   return (
                   <ReactMarkdown
                     remarkPlugins={markdownPlugins}

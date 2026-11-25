@@ -25,6 +25,8 @@ const SECRET_PATHS = Object.freeze([
     ['doubaoApiKey'],
     ['customApiKey'],
     ['customDrawingKey'],
+    ['customVideoKey'],
+    ['customVideoRouterKey'],
     ['copilotToken'],
     ['thirdPartyChats', 'telegram', 'botToken'],
     ['thirdPartyChats', 'feishu', 'appSecret'],

@@ -2,7 +2,7 @@ import React, { useId, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
-import { BookOpen, Brain, ChevronRight, Terminal, Search, Globe, FolderOpen, PencilLine, Server, Loader2, AlertCircle, Clock, FileDiff, Undo2, X, Copy, Check, Palette, Music2, GitBranch, ShieldCheck } from 'lucide-react';
+import { BookOpen, Brain, ChevronRight, Terminal, Search, Globe, FolderOpen, PencilLine, Server, Loader2, AlertCircle, Clock, FileDiff, Undo2, X, Copy, Check, Palette, Music2, Video, GitBranch, ShieldCheck } from 'lucide-react';
 import { actionKind, actionCategory, actionState, changeStats, fileName, activitySegments, activityBatches, activitySummary } from '../utils/agentActivity';
 import { localize } from '../utils/localize';
 import { parseSearchObservation, parseVerificationObservation } from '../utils/searchResults';
@@ -30,6 +30,7 @@ function ActivityIcon({ part, state }) {
   if (state === 'approval') return <Clock size={14} />;
   const kind = actionKind(part);
   const Icon = part.type === 'reasoning' ? Brain : kind === 'browse' ? Globe : kind === 'draw' ? Palette
+    : kind === 'generatevideo' ? Video
     : kind === 'composemusic' ? Music2 : { read: BookOpen, edit: PencilLine, command: Terminal, search: Search, verify: ShieldCheck, explore: FolderOpen }[actionCategory(part)] || Server;
   return <Icon size={14} strokeWidth={1.6} />;
 }
@@ -60,7 +61,7 @@ function ToolTarget({ part }) {
     deletefile: local('删除', 'Delete'), deletedirectory: local('移入回收站', 'Move folder to Trash'), ensuredir: local('创建目录', 'Create folder'), createprojectfolder: local('创建项目', 'Create project'),
     terminal: local('运行命令', 'Run command'), search: local('搜索', 'Search'), verifyclaim: local('核查说法', 'Verify claim'), browse: local('浏览', 'Browse'),
     listdir: local('查看目录', 'List directory'), getrepomap: local('查看代码结构', 'Explore code'),
-    draw: local('生成图片', 'Generate image'), composemusic: local('创作音乐', 'Compose music'),
+    draw: local('生成图片', 'Generate image'), generatevideo: local('生成视频', 'Generate video'), composemusic: local('创作音乐', 'Compose music'),
     diagram: local('绘制图表', 'Render diagram'), manage_hosted_tasks: local('管理定时任务', 'Manage scheduled tasks'),
     savememory: local('保存记忆', 'Save memory'), searchskills: local('查找技能', 'Find skills'),
     showcallcomponent: local('展示内容', 'Show content'), closecallcomponent: local('收起内容', 'Close content'),

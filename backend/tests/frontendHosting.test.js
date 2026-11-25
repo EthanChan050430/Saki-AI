@@ -36,12 +36,22 @@ test('frontend HTML is revalidated and missing assets do not fall back to HTML',
 });
 
 test('the automatic model route skips 123 Cloud share pages and relays only known models', async t => {
-    const { getAutomaticTtsModelSources } = require('../services/ttsModelSources');
+    const { getAutomaticTtsModelSources, getTtsModelDownloadUrls, getTtsModelSources } = require('../services/ttsModelSources');
+    const githubUrl = getTtsModelSources({}).github;
     assert.equal(getAutomaticTtsModelSources({ SAKI_TTS_123PAN_SHARE_URL: 'https://share.123pan.cn/example' }).pan123, undefined);
     assert.deepEqual(getAutomaticTtsModelSources({
         SAKI_TTS_123PAN_DIRECT_URL: 'https://example.com/model',
         SAKI_TTS_ONEDRIVE_URL: 'https://1drv.ms/example',
     }).pan123, ['https://example.com/model', './model-download/pan123']);
+    assert.deepEqual(getAutomaticTtsModelSources({
+        SAKI_TTS_GITHUB_MIRROR: 'https://mirror.example.com, http://insecure.example.com/, https://gh-proxy.com/',
+    }).githubMirror, [
+        'https://mirror.example.com/' + githubUrl,
+        'https://gh-proxy.com/' + githubUrl,
+        'https://gh-proxy.org/' + githubUrl,
+        './model-download/github-mirror',
+    ]);
+    assert.equal(getTtsModelDownloadUrls('github-mirror').length >= 4, true);
 
     const app = express();
     mountFrontend(app, { serveFrontend: false });
@@ -54,7 +64,26 @@ test('the automatic model route skips 123 Cloud share pages and relays only know
     const config = await response.json();
     assert.equal(response.headers.get('cache-control'), 'no-store');
     assert.equal(config.country, 'CN');
+    assert.match(config.githubMirror, /^https:\/\/.+\/sherpa-onnx-wasm-main-tts\.data$/);
+    assert.equal(config.automatic.githubMirror.at(-1), './model-download/github-mirror');
     assert.deepEqual(config.automatic.github, ['./model-download/github']);
     assert.equal((await fetch(origin + '/api/tts/model-download/unknown')).status, 404);
     assert.equal((await fetch(origin + '/api/tts/model-download/github', { method: 'HEAD' })).status, 405);
+    assert.equal((await fetch(origin + '/api/tts/model-download/github-mirror', { method: 'HEAD' })).status, 405);
+
+    const originalFetch = globalThis.fetch;
+    const seenMirrors = [];
+    globalThis.fetch = async (input, init) => {
+        const url = String(input);
+        if (url.startsWith(origin)) return originalFetch(input, init);
+        seenMirrors.push(url);
+        return new Response('<html>bad gateway</html>', {
+            status: 502,
+            headers: { 'Content-Type': 'text/html' },
+        });
+    };
+    t.after(() => { globalThis.fetch = originalFetch; });
+    const relayRes = await fetch(origin + '/api/tts/model-download/github-mirror');
+    assert.equal(relayRes.status, 502);
+    assert.deepEqual(seenMirrors, getTtsModelDownloadUrls('github-mirror'));
 });

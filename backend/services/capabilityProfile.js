@@ -20,6 +20,21 @@ function getDrawingCapabilityState(config = {}) {
     return 'available in the app, but not configured right now';
 }
 
+function getVideoCapabilityState(config = {}) {
+    const provider = String(config.videoProvider || '').trim().toLowerCase();
+    const model = String(config.customVideoModel || '').trim();
+
+    if (!provider || provider === 'none') {
+        return 'disabled in settings';
+    }
+    if (provider === 'custom') {
+        const hasCreds = Boolean(String(config.customVideoUrl || '').trim() && String(config.customVideoKey || '').trim());
+        if (!hasCreds) return 'enabled via custom video API, but base URL or API key is missing';
+        return model ? `enabled via custom video API (${model})` : 'enabled via custom video API';
+    }
+    return `enabled via ${provider}`;
+}
+
 function getTtsCapabilityState(config = {}) {
     const provider = String(config.ttsProvider || 'browser').trim().toLowerCase();
     if (provider === 'gpt-sovits') {
@@ -92,6 +107,7 @@ function buildCapabilityProfile({
         '- Deep Reading mode: multi-step research with sources and exportable reports.',
         '- PPT mode: generate slide decks and export presentation files.',
         `- Drawing: ${getDrawingCapabilityState(config)}.`,
+        `- Video generation: ${getVideoCapabilityState(config)}.`,
         `- Instrumental music: ${musicState}.`,
         `- Voice output: ${getTtsCapabilityState(config)}.`,
         '- Skills: select installed skills with @ for this message; only selected skills can be searched or read in this turn.',
@@ -109,6 +125,7 @@ function buildCapabilityProfile({
 module.exports = {
     buildCapabilityProfile,
     getDrawingCapabilityState,
+    getVideoCapabilityState,
     getQqBridgeCapabilityState,
     getTtsCapabilityState,
 };

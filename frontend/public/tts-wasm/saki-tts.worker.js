@@ -78,24 +78,30 @@ async function verifyModelPackage(bytes) {
   return bytes;
 }
 
+async function tryDownloadSource(urls, base) {
+  for (const url of urls) {
+    try {
+      const bytes = await downloadModel(new URL(url, base));
+      return await verifyModelPackage(bytes);
+    } catch {}
+  }
+  return null;
+}
+
 async function downloadAutomaticModel(sourcesUrl) {
   self.postMessage({ type: 'selecting-source' });
   const sources = await fetchModelSources(sourcesUrl).catch(() => ({}));
   const country = sources.automatic ? await getIpCountry(sources.country) : '';
   const order = country === 'CN'
-    ? ['pan123', 'onedrive', 'github', 'google']
-    : ['github', 'google', 'pan123', 'onedrive'];
+    ? ['pan123', 'onedrive', 'githubMirror', 'github', 'google']
+    : ['github', 'google', 'pan123', 'onedrive', 'githubMirror'];
   const base = new URL(sourcesUrl, self.location.href);
   for (const source of order) {
     const urls = sources.automatic?.[source];
     if (!urls?.length) continue;
     self.postMessage({ type: 'download-source', source });
-    for (const url of urls) {
-      try {
-        const bytes = await downloadModel(new URL(url, base));
-        return await verifyModelPackage(bytes);
-      } catch {}
-    }
+    const bytes = await tryDownloadSource(urls, base);
+    if (bytes) return bytes;
   }
   self.postMessage({ type: 'download-source', source: 'server' });
   return null;
@@ -126,6 +132,13 @@ async function loadModelPackage(file, source, sourcesUrl) {
     if (!url) throw new Error('Google Drive 下载线路暂不可用。');
     self.postMessage({ type: 'download-source', source });
     bytes = await verifyModelPackage(await downloadModel(url));
+  } else if (source === 'githubMirror') {
+    const sources = await fetchModelSources(sourcesUrl);
+    const urls = sources.automatic?.githubMirror;
+    if (!urls?.length) throw new Error('GitHub 镜像下载线路暂不可用。');
+    self.postMessage({ type: 'download-source', source });
+    bytes = await tryDownloadSource(urls, new URL(sourcesUrl, self.location.href));
+    if (!bytes) throw new Error('GitHub 镜像下载失败，请切换线路或导入已下载的模型。');
   } else {
     throw new Error('请先下载模型，再选择导入模型文件。');
   }

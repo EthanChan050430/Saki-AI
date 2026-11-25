@@ -161,6 +161,8 @@ describe('redactConfigForRemote', () => {
         apiKey: 'sk-live-1',
         deepseekApiKey: 'sk-live-2',
         customDrawingKey: 'draw-key',
+        customVideoKey: 'video-key',
+        customVideoRouterKey: 'router-key',
         copilotToken: 'gh-token',
         workspacePath: 'D:/work',
         thirdPartyChats: {
@@ -179,6 +181,8 @@ describe('redactConfigForRemote', () => {
         assert.equal(safe.apiKey, REDACTED);
         assert.equal(safe.deepseekApiKey, REDACTED);
         assert.equal(safe.customDrawingKey, REDACTED);
+        assert.equal(safe.customVideoKey, REDACTED);
+        assert.equal(safe.customVideoRouterKey, REDACTED);
         assert.equal(safe.copilotToken, REDACTED);
         assert.equal(safe.thirdPartyChats.qqbot.clientSecret, REDACTED);
         assert.equal(safe.thirdPartyChats.telegram.botToken, REDACTED);

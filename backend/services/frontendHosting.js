@@ -3,22 +3,46 @@ const path = require('node:path');
 const express = require('express');
 const { Transform } = require('node:stream');
 const { pipeline } = require('node:stream/promises');
-const { size, getTtsModelSources, getAutomaticTtsModelSources, getTtsModelDownloadUrl, fetchTtsModelResponse } = require('./ttsModelSources');
+const { size, getTtsModelSources, getAutomaticTtsModelSources, getTtsModelDownloadUrls, fetchTtsModelResponse } = require('./ttsModelSources');
 
 async function relayTtsModel(req, res) {
     const source = req.params.source;
-    const url = ['pan123', 'onedrive', 'github'].includes(source) && getTtsModelDownloadUrl(source);
-    if (!url) return res.status(404).json({ error: 'Model download source unavailable.' });
+    const urls = ['pan123', 'onedrive', 'github', 'github-mirror'].includes(source)
+        ? getTtsModelDownloadUrls(source)
+        : [];
+    if (!urls.length) return res.status(404).json({ error: 'Model download source unavailable.' });
 
     const connection = new AbortController();
     res.once('close', () => connection.abort());
     const signal = AbortSignal.any([connection.signal, AbortSignal.timeout(15 * 60 * 1000)]);
+    let detachAbort = null;
     try {
-        const upstream = await fetchTtsModelResponse(source, url, signal);
-        const length = upstream.headers.get('content-length');
-        if (!upstream.ok || !upstream.body || upstream.headers.get('content-type')?.includes('text/html') ||
-            (length && Number(length) !== size)) {
-            await upstream.body?.cancel();
+        let upstream = null;
+        for (const url of urls) {
+            if (signal.aborted) break;
+            const attempt = new AbortController();
+            const onAbort = () => attempt.abort();
+            signal.addEventListener('abort', onAbort, { once: true });
+            const headerTimer = setTimeout(() => attempt.abort(), 20_000);
+            try {
+                const candidate = await fetchTtsModelResponse(source, url, attempt.signal);
+                clearTimeout(headerTimer);
+                const length = candidate.headers.get('content-length');
+                if (candidate.ok && candidate.body && !candidate.headers.get('content-type')?.includes('text/html') &&
+                    (!length || Number(length) === size)) {
+                    upstream = candidate;
+                    detachAbort = () => signal.removeEventListener('abort', onAbort);
+                    break;
+                }
+                signal.removeEventListener('abort', onAbort);
+                await candidate.body?.cancel();
+            } catch (error) {
+                clearTimeout(headerTimer);
+                signal.removeEventListener('abort', onAbort);
+                if (signal.aborted) throw error;
+            }
+        }
+        if (!upstream) {
             return res.status(502).json({ error: 'Model download source did not return the expected file.' });
         }
 
@@ -39,6 +63,8 @@ async function relayTtsModel(req, res) {
         if (res.destroyed) return;
         if (res.headersSent) res.destroy();
         else res.status(502).json({ error: 'Model download source unavailable.' });
+    } finally {
+        detachAbort?.();
     }
 }
 
