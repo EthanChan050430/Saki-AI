@@ -35,15 +35,30 @@ function nativeToolsFromRegistry(registry) {
 
 function createNativeCallAccumulator(nameMap) {
     const calls = new Map();
+    const idToIndex = new Map();
+    let lastIndex = null;
     return {
         addOpenAI(deltas = []) {
             for (const delta of deltas) {
-                const index = Number.isInteger(delta.index) ? delta.index : calls.size;
+                let index;
+                if (Number.isInteger(delta.index)) {
+                    index = delta.index;
+                } else if (delta.id && idToIndex.has(delta.id)) {
+                    index = idToIndex.get(delta.id);
+                } else if (!delta.id && !delta.function?.name && lastIndex !== null && calls.has(lastIndex)) {
+                    index = lastIndex;
+                } else {
+                    index = calls.size;
+                }
                 const current = calls.get(index) || { id: '', name: '', arguments: '' };
-                if (delta.id) current.id = delta.id;
+                if (delta.id) {
+                    current.id = delta.id;
+                    idToIndex.set(delta.id, index);
+                }
                 if (delta.function?.name) current.name += delta.function.name;
                 if (delta.function?.arguments) current.arguments += delta.function.arguments;
                 calls.set(index, current);
+                lastIndex = index;
             }
         },
         addAnthropic(event) {
@@ -83,7 +98,9 @@ function createNativeCallAccumulator(nameMap) {
                     const object = call.arguments ? JSON.parse(call.arguments) : {};
                     if (!object || typeof object !== 'object' || Array.isArray(object)) throw new Error('Tool arguments must be a JSON object.');
                     const args = tool.mcp ? [JSON.stringify(object)] : tool.params.map(param => {
-                        const value = object[param];
+                        const value = param === 'text' && tool.name === 'respond'
+                            ? (object.text ?? object.content ?? object.message ?? object.reply ?? object.response ?? object.answer)
+                            : object[param];
                         return value === undefined || value === null ? '' : (typeof value === 'string' ? value : JSON.stringify(value));
                     });
                     return {
@@ -126,12 +143,30 @@ function safeObject(raw) {
 
 const NATIVE_TOOL_PROVIDERS = new Set([
     'openai', 'nvidia', 'deepseek', 'zhipu', 'gemini', 'moonshot', 'tongyi',
-    'doubao', 'minimax', 'anthropic', 'ollama', 'copilot',
+    'doubao', 'minimax', 'anthropic', 'ollama', 'copilot', 'custom',
+]);
+
+const REASONING_CONTENT_PROVIDERS = new Set([
+    'deepseek', 'moonshot', 'zhipu', 'tongyi', 'doubao', 'minimax', 'nvidia', 'custom',
 ]);
 
 function supportsNativeTools(provider) {
     const normalized = String(provider || '').trim().toLowerCase();
     return NATIVE_TOOL_PROVIDERS.has(normalized === 'github' ? 'copilot' : normalized);
+}
+
+function isDeepSeekModel(provider = '', model = '') {
+    const p = String(provider || '').trim().toLowerCase();
+    const m = String(model || '').trim().toLowerCase();
+    return p === 'deepseek' || /deepseek/.test(m);
+}
+
+function shouldPreserveReasoningContent(provider = '', model = '') {
+    const p = String(provider || '').trim().toLowerCase();
+    if (!p || p === 'anthropic' || p === 'ollama' || p === 'openai' || p === 'gemini' || p === 'copilot' || p === 'github') {
+        return false;
+    }
+    return REASONING_CONTENT_PROVIDERS.has(p) || isDeepSeekModel(p, model);
 }
 
 function toolHistoryProvider(provider) {
@@ -151,10 +186,20 @@ function extractErrorText(error) {
     ].filter(Boolean).join(' ').toLowerCase();
 }
 
+function isReasoningContentRejection(error) {
+    const status = Number(error?.response?.status || error?.status || 0);
+    const message = extractErrorText(error);
+    if (!message || !/reasoning_content/.test(message)) return false;
+    if (/missing\s+[`'"]?reasoning_content/.test(message)) return false;
+    return status === 400 || status === 422
+        || /unknown|unrecognized|extra_forbidden|unexpected|unsupported|not support|invalid/.test(message);
+}
+
 function isToolSchemaRejection(error) {
     const status = Number(error?.response?.status || error?.status || 0);
     const message = extractErrorText(error);
     if (!message) return false;
+    if (/reasoning_content/.test(message)) return false;
     const mentionsTools = /tool|function.?call|input_schema/.test(message);
     const rejected = status === 400 || status === 404 || status === 422
         || /unsupported|not support|unknown parameter|invalid|unrecognized|does not|doesn't/.test(message);
@@ -167,37 +212,101 @@ function isOllamaToolParseError(error) {
     return /xml syntax error|tool.?call pars(?:e|ing) failed|failed to parse tool.?call|unexpected eof.*xml|tool parser/i.test(message);
 }
 
+function stripReasoningContentFromMessages(messages) {
+    if (!Array.isArray(messages)) return 0;
+    let stripped = 0;
+    for (const msg of messages) {
+        if (msg && typeof msg === 'object' && Object.hasOwn(msg, 'reasoning_content')) {
+            delete msg.reasoning_content;
+            stripped += 1;
+        }
+    }
+    return stripped;
+}
+
 /**
- * Record one executed native call plus its observation. One pair per call is
- * valid for every supported provider and is easier to keep complete than a batch.
+ * Record all executed native calls from a single model turn as ONE assistant
+ * message (preserving reasoning_content for DeepSeek/thinking providers) plus
+ * every corresponding tool observation.
  */
-function appendToolExchange(messages, provider, { match, observation, assistantText = '' } = {}) {
-    if (!Array.isArray(messages) || !match?.native || !match.callId) return false;
-    const providerName = match.providerName || match.name;
-    const text = String(observation ?? '');
+function appendToolTurnExchange(
+    messages,
+    provider,
+    {
+        entries = [],
+        assistantText = '',
+        reasoningContent = '',
+        model = '',
+        hadReasoningContent = false,
+        disableReasoningPassback = false,
+    } = {}
+) {
+    if (!Array.isArray(messages) || !Array.isArray(entries) || entries.length === 0) return false;
+    const validEntries = entries.filter(entry => entry?.match?.native && entry.match.callId);
+    if (validEntries.length === 0) return false;
+
     if (toolHistoryProvider(provider) === 'anthropic') {
         messages.push({
             role: 'assistant',
-            content: [{ type: 'tool_use', id: match.callId, name: providerName, input: match.input || safeObject(match.rawArgs) }],
+            content: validEntries.map(({ match }) => ({
+                type: 'tool_use',
+                id: match.callId,
+                name: match.providerName || match.name,
+                input: match.input || safeObject(match.rawArgs),
+            })),
         });
         messages.push({
             role: 'user',
-            content: [{ type: 'tool_result', tool_use_id: match.callId, content: text, is_error: Boolean(match.error) }],
+            content: validEntries.map(({ match, observation }) => ({
+                type: 'tool_result',
+                tool_use_id: match.callId,
+                content: String(observation ?? ''),
+                is_error: Boolean(match.error),
+            })),
         });
         return true;
     }
+
     // Empty string, not null: Gemini and Ollama reject null content on tool turns.
-    messages.push({
+    const assistantMsg = {
         role: 'assistant',
         content: assistantText ? String(assistantText) : '',
-        tool_calls: [{
+        tool_calls: validEntries.map(({ match }) => ({
             id: match.callId,
             type: 'function',
-            function: { name: providerName, arguments: match.rawArgs || '{}' },
-        }],
-    });
-    messages.push({ role: 'tool', tool_call_id: match.callId, tool_name: providerName, content: text });
+            function: { name: match.providerName || match.name, arguments: match.rawArgs || '{}' },
+        })),
+    };
+    const preserveReasoning = !disableReasoningPassback && shouldPreserveReasoningContent(provider, model);
+    if (preserveReasoning) {
+        const hasReasoningText = typeof reasoningContent === 'string' && reasoningContent.length > 0;
+        const requiresField = isDeepSeekModel(provider, model)
+            && (hadReasoningContent || /reasoner|r1|thinking/i.test(String(model || '')));
+        if (hasReasoningText || requiresField) {
+            assistantMsg.reasoning_content = hasReasoningText ? reasoningContent : '';
+        }
+    }
+    messages.push(assistantMsg);
+    for (const { match, observation } of validEntries) {
+        const providerName = match.providerName || match.name;
+        messages.push({ role: 'tool', tool_call_id: match.callId, name: providerName, content: String(observation ?? '') });
+    }
     return true;
+}
+
+/**
+ * Record one executed native call plus its observation.
+ */
+function appendToolExchange(messages, provider, { match, observation, assistantText = '', reasoningContent = '', model = '', hadReasoningContent = false, disableReasoningPassback = false } = {}) {
+    if (!match?.native || !match.callId) return false;
+    return appendToolTurnExchange(messages, provider, {
+        entries: [{ match, observation }],
+        assistantText,
+        reasoningContent,
+        model,
+        hadReasoningContent,
+        disableReasoningPassback,
+    });
 }
 
 function isNativeToolMessage(message, style) {
@@ -305,8 +414,7 @@ function toOllamaMessage(message) {
 
 const NATIVE_PROTOCOL_NOTE = `## Native tool protocol
 Structured function calls are enabled for this model.
-Prefer the provider's native function-calling channel. Do not also write Tool: or XML for a call you already made natively.
-If the native channel is unavailable, fall back to one Tool: call per action.
+Always invoke tools through the provider's native function-calling channel. Never write Tool:, bare toolName(...), DSML, or XML tool markup in the text channel.
 Never write an Observation yourself. A final answer must be a respond call, not plain text.
 Do not call respond in the same turn as another tool. That respond is dropped until the tool results come back.`;
 
@@ -325,9 +433,14 @@ module.exports = {
     openAIHistoryMessages,
     anthropicHistoryMessages,
     supportsNativeTools,
+    isDeepSeekModel,
+    shouldPreserveReasoningContent,
     toolHistoryProvider,
     isToolSchemaRejection,
+    isReasoningContentRejection,
     isOllamaToolParseError,
+    stripReasoningContentFromMessages,
+    appendToolTurnExchange,
     appendToolExchange,
     alignNativeToolHistory,
     recordDeferredNativeRespond,

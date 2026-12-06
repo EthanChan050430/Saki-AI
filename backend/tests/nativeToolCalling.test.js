@@ -2,8 +2,19 @@
 
 const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
 
-const { createToolRegistry, parseToolCalls, normalizeRespondText } = require('../services/agentTools.js');
+const {
+    createToolRegistry,
+    parseToolCalls,
+    normalizeRespondText,
+    formatToolCallForHistory,
+    stripParsedToolCalls,
+    detectMalformedToolCall,
+    stripLeakedToolSyntax,
+} = require('../services/agentTools.js');
 const { parseModelToolMarkup, cleanSavedToolMarkup } = require('../services/modelToolMarkup');
 
 it('recovers bare search markup while preserving quoted tool examples and ignoring unsupported actions', () => {
@@ -57,6 +68,9 @@ const {
     createNativeCallAccumulator,
     supportsNativeTools,
     isToolSchemaRejection,
+    isReasoningContentRejection,
+    stripReasoningContentFromMessages,
+    appendToolTurnExchange,
     appendToolExchange,
     alignNativeToolHistory,
     recordDeferredNativeRespond,
@@ -310,5 +324,227 @@ describe('respond newline decoding and normalization', () => {
             normalizeRespondText(raw),
             '[expression:think.png]\n内容\n\n## 标题\n1. 条目\n   - 子条目 `\\n` 与 C:\\new\\a.txt\n[expression:ok.png]'
         );
+    });
+});
+
+describe('DeepSeek long-task robustness', () => {
+    it('parses and strips hybrid toolName(<｜DSML｜parameter ...>) and unclosed trailing DSML invocations', () => {
+        const tools = registry();
+        const hybrid = 'terminal(<｜DSML｜parameter name="command" string="true">cd /opt/saki-ai/data/uploads && python3 - <<\'EOF\'\nprint(1)\nEOF</｜DSML｜parameter>)';
+        const hybridParsed = parseToolCalls(hybrid, tools);
+        assert.equal(hybridParsed.length, 1);
+        assert.equal(hybridParsed[0].name, 'terminal');
+        assert.match(hybridParsed[0].parsedArgs[0], /python3/);
+        assert.equal(parseModelToolMarkup(`先检查文件\n${hybrid}`).text.trim(), '先检查文件');
+
+        const unclosedInvoke = '<｜DSML｜function_calls><｜DSML｜invoke name="readFile"><｜DSML｜parameter name="path" string="true">notes.md</｜DSML｜parameter>';
+        const recovered = parseToolCalls(unclosedInvoke, tools);
+        assert.equal(recovered.length, 1);
+        assert.equal(recovered[0].name, 'readFile');
+        assert.equal(recovered[0].parsedArgs[0], 'notes.md');
+    });
+
+    it('parses and strips DeepSeek <｜tool▁call▁begin｜> token markup and <tool_call> JSON', () => {
+        const tools = registry();
+        const dsToken = '分析中。<｜tool▁calls▁begin｜><｜tool▁call▁begin｜>function<｜tool▁sep｜>readFile\n```json\n{"path":"slides.pptx","startLine":1,"endLine":50}\n```<｜tool▁call▁end｜><｜tool▁calls▁end｜>';
+        const calls = parseToolCalls(dsToken, tools);
+        assert.equal(calls.length, 1);
+        assert.equal(calls[0].name, 'readFile');
+        assert.deepEqual(calls[0].parsedArgs, ['slides.pptx', '1', '50']);
+        assert.equal(parseModelToolMarkup(dsToken).text, '分析中。');
+
+        const jsonToolCall = '<tool_call>{"name":"listDir","arguments":{"path":"data/uploads"}}</tool_call>';
+        const jsonCalls = parseToolCalls(jsonToolCall, tools);
+        assert.equal(jsonCalls.length, 1);
+        assert.equal(jsonCalls[0].name, 'listDir');
+        assert.equal(jsonCalls[0].parsedArgs[0], 'data/uploads');
+    });
+
+    it('detects leaked or truncated malformed tool calls while ignoring code fences', () => {
+        const tools = registry();
+        const leakedBare = 'terminal(cd /opt/saki-ai/data/uploads && python3 - <<\'EOF\'\nimport zipfile\nEOF 60';
+        const leakedResult = detectMalformedToolCall(leakedBare, tools);
+        assert.equal(leakedResult.detected, true);
+        assert.equal(leakedResult.toolName, 'terminal');
+
+        const truncatedDsml = '我来看看\n<｜DSML｜function_calls><｜DSML｜invoke name="terminal"><｜DSML｜parameter name="command">python3 -c "print(1';
+        const dsmlResult = detectMalformedToolCall(truncatedDsml, tools);
+        assert.equal(dsmlResult.detected, true);
+        assert.equal(dsmlResult.reason, 'malformed_dsml');
+
+        const codeExample = '```bash\nterminal(ls -la)\n```\n普通回答完成。';
+        assert.equal(detectMalformedToolCall(codeExample, tools).detected, false);
+        assert.equal(detectMalformedToolCall('这里是最终分析总结，不需要再调用工具。', tools).detected, false);
+    });
+
+    it('formats canonical history lines and strips executed calls from preface', () => {
+        const tools = registry();
+        const raw = '我先看一下。\n<｜DSML｜function_calls><｜DSML｜invoke name="terminal"><｜DSML｜parameter name="command" string="true">ls -la</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜function_calls>';
+        const calls = parseToolCalls(raw, tools);
+        assert.equal(calls.length, 1);
+        assert.equal(formatToolCallForHistory(calls[0], tools.get('terminal')), 'Tool: terminal("ls -la")');
+        assert.equal(parseModelToolMarkup(stripParsedToolCalls(raw, calls)).text.trim(), '我先看一下。');
+    });
+
+    it('enables native tools for custom provider and preserves reasoning_content across multi-tool DeepSeek turns', () => {
+        assert.equal(supportsNativeTools('custom'), true);
+        assert.equal(supportsNativeTools('deepseek'), true);
+
+        const messages = [{ role: 'user', content: 'analyze files' }];
+        const ok = appendToolTurnExchange(messages, 'deepseek', {
+            entries: [
+                {
+                    match: { native: true, callId: 'call_1', providerName: 'readFile', name: 'readFile', rawArgs: '{"path":"a.md"}' },
+                    observation: 'file a',
+                },
+                {
+                    match: { native: true, callId: 'call_2', providerName: 'terminal', name: 'terminal', rawArgs: '{"command":"ls"}' },
+                    observation: 'file b',
+                },
+            ],
+            assistantText: '',
+            reasoningContent: 'Need to inspect both files first.',
+            model: 'deepseek-reasoner',
+            hadReasoningContent: true,
+        });
+        assert.equal(ok, true);
+        assert.equal(messages.length, 4); // 1 user + 1 assistant + 2 tool results
+        assert.equal(messages[1].role, 'assistant');
+        assert.equal(messages[1].reasoning_content, 'Need to inspect both files first.');
+        assert.equal(messages[1].tool_calls.length, 2);
+        assert.equal(messages[2].name, 'readFile');
+        assert.equal(messages[3].name, 'terminal');
+        assert.deepEqual(alignNativeToolHistory(messages, 'deepseek'), messages);
+
+        // Also preserves reasoning_content for DeepSeek models routed through custom provider.
+        const customMsgs = [];
+        appendToolTurnExchange(customMsgs, 'custom', {
+            entries: [{ match: { native: true, callId: 'call_3', providerName: 'listDir', name: 'listDir', rawArgs: '{}' }, observation: 'ok' }],
+            reasoningContent: 'thinking...',
+            model: 'deepseek-v3.2',
+            hadReasoningContent: true,
+        });
+        assert.equal(customMsgs[0].reasoning_content, 'thinking...');
+
+        // Detects proxy rejection of reasoning_content (distinct from missing reasoning_content) and strips cleanly.
+        assert.equal(isReasoningContentRejection({ response: { status: 400, data: { error: { message: 'Extra inputs are not permitted: reasoning_content' } } } }), true);
+        assert.equal(isReasoningContentRejection({ response: { status: 400, data: { error: { message: 'Missing `reasoning_content` field in the assistant message' } } } }), false);
+        assert.equal(stripReasoningContentFromMessages(customMsgs), 1);
+        assert.equal(Object.hasOwn(customMsgs[0], 'reasoning_content'), false);
+    });
+
+    it('strips XML <call>, <invoke>, <function_calls>, <tool_call id="...">, and multiline partial tails', () => {
+        const tools = registry();
+        const invokeXml = '我先读一下。\n<function_calls><invoke name="readFile"><parameter name="path">notes.md</parameter></invoke></function_calls>';
+        const invokeParsed = parseToolCalls(invokeXml, tools);
+        assert.equal(invokeParsed.length, 1);
+        assert.equal(invokeParsed[0].name, 'readFile');
+        assert.equal(invokeParsed[0].parsedArgs[0], 'notes.md');
+        assert.equal(parseModelToolMarkup(invokeXml).text.trim(), '我先读一下。');
+
+        const attrToolCall = '结果如下：<tool_call id="call_abc">{"name":"listDir","arguments":{"path":"."}}</tool_call>';
+        assert.equal(parseModelToolMarkup(attrToolCall).text.trim(), '结果如下：');
+
+        const gemmaCall = '查询中<call:search{query:天气}></call:search>';
+        assert.equal(parseModelToolMarkup(gemmaCall).text.trim(), '查询中');
+
+        const callNameXml = '执行中\n<call name="terminal">{"command":"ls"}</call>';
+        assert.equal(parseModelToolMarkup(callNameXml).text.trim(), '执行中');
+
+        // Holds back incomplete multiline XML/DSML fragments during streaming.
+        assert.equal(parseModelToolMarkup('分析中\n<tool_call\nid="call_1"', true).text.trim(), '分析中');
+        assert.equal(parseModelToolMarkup('分析中\n<invoke name="readFile">\n<parameter name="path"', true).text.trim(), '分析中');
+
+        const [cleanedMsg] = cleanSavedToolMarkup([{ role: 'assistant', content: invokeXml }]);
+        assert.equal(cleanedMsg.content, '我先读一下。');
+    });
+
+    it('catches Markdown-wrapped, bare, zero-arg, JSON, XML, and fenced-only leaked tool calls', () => {
+        const tools = registry();
+
+        // Markdown-wrapped Tool: calls are parsed instead of leaking.
+        const mdWrapped = '**Tool:** readFile("README.md")\n- Tool: listSkills()';
+        const mdCalls = parseToolCalls(mdWrapped, tools);
+        assert.deepEqual(mdCalls.map(c => c.name), ['readFile', 'listSkills']);
+
+        // Malformed / leaked patterns not parsed as valid Tool: calls.
+        assert.deepEqual(detectMalformedToolCall('好呀，我先读：\nreadFile(path="a.md")', tools), {
+            detected: true,
+            reason: 'bare_tool_call',
+            toolName: 'readFile',
+        });
+        assert.equal(detectMalformedToolCall('listSkills()', tools).reason, 'bare_tool_call');
+        assert.equal(detectMalformedToolCall('terminal("ls")\n下一步继续', tools).reason, 'bare_tool_call');
+        assert.equal(detectMalformedToolCall('Tool: listSkills', tools).detected, true);
+        assert.equal(detectMalformedToolCall('{"name":"terminal","arguments":{"command":"ls"}}', tools).detected, true);
+        assert.equal(detectMalformedToolCall('准备调用\n<function_calls><invoke name="readFile">', tools).detected, true);
+        assert.equal(detectMalformedToolCall('```text\nTool: terminal("ls")\n```', tools).reason, 'fenced_tool_call');
+
+        // Preserve prose / code block examples mixed with explanation.
+        assert.equal(parseToolCalls('Example:\nwriteFile("x", "y")', tools).length, 0);
+        assert.equal(detectMalformedToolCall('```bash\nterminal(ls -la)\n```\n普通回答完成。', tools).detected, false);
+    });
+
+    it('strips leaked tool syntax with stripLeakedToolSyntax without losing normal text', () => {
+        const tools = registry();
+        const raw = '我先帮你看下目录。\nreadFile(path="a.md")\n<invoke name="terminal"><parameter name="command">ls</parameter></invoke>\n总结完毕。';
+        const stripped = stripLeakedToolSyntax(raw, tools);
+        assert.match(stripped, /我先帮你看下目录。/);
+        assert.match(stripped, /总结完毕。/);
+        assert.doesNotMatch(stripped, /readFile\(path=/);
+        assert.doesNotMatch(stripped, /<invoke/);
+    });
+
+    it('assembles OpenAI tool_call deltas missing index and supports respond field aliases', () => {
+        const tools = registry();
+        const nativeSpec = nativeToolsFromRegistry(tools);
+        const acc = createNativeCallAccumulator(nativeSpec.names);
+
+        acc.addOpenAI([{ id: 'call_1', function: { name: 'respond', arguments: '{"content":' } }]);
+        acc.addOpenAI([{ id: 'call_1', function: { arguments: '"整理好了"}' } }]);
+        acc.addOpenAI([{ function: { name: '', arguments: '' } }]);
+
+        const matches = acc.toMatches(tools);
+        assert.equal(matches.length, 1);
+        assert.equal(matches[0].name, 'respond');
+        assert.deepEqual(matches[0].parsedArgs, ['整理好了']);
+
+        const msgAcc = createNativeCallAccumulator(nativeSpec.names);
+        msgAcc.addOpenAI([{ index: 0, id: 'call_2', function: { name: 'respond', arguments: '{"reply":"收到"}' } }]);
+        assert.deepEqual(msgAcc.toMatches(tools)[0].parsedArgs, ['收到']);
+    });
+
+    it('parseResponseStream strips Thought, deferred respond, and bare tool leaks while preserving fenced code and chat JSON', () => {
+        const serverSource = fs.readFileSync(path.join(__dirname, '..', 'server.js'), 'utf8');
+        const start = serverSource.indexOf('function parseStreamingArgs(');
+        const end = serverSource.indexOf('// --- Agent Logic ---');
+        assert.notEqual(start, -1);
+        assert.ok(end > start);
+
+        const sandbox = { normalizeRespondText };
+        vm.runInNewContext(serverSource.slice(start, end), sandbox);
+        const { parseResponseStream } = sandbox;
+        const tools = registry();
+
+        // Holds back Thought: and strips bare tool calls in streaming/final Agent mode.
+        assert.equal(parseResponseStream('Thought: 先检查文件\n', tools, true).text, '');
+        assert.equal(parseResponseStream('好呀，我先读：\nreadFile(path="a.md")', tools, true).text.trim(), '好呀，我先读：');
+        assert.equal(parseResponseStream('好呀，我先读：\nreadFile(path="a.md")', tools, false).text.trim(), '好呀，我先读：');
+
+        // Suppresses premature respond(...) when real tools appear in the same turn.
+        const combined = parseResponseStream('前置说明\nTool: terminal("ls")\nTool: respond("还没跑完就总结")', tools, false);
+        assert.equal(combined.text.trim(), '前置说明');
+        assert.equal(combined.toolCalls.length, 1);
+
+        // Keeps fenced Tool: inside respond(...) intact instead of cutting on the inner newline.
+        const respondWithFence = 'Tool: respond("示例：\\n```\\nTool: terminal(\\"ls\\")\\n```\\n结束")';
+        const parsedFence = parseResponseStream(respondWithFence, tools, false);
+        assert.equal(parsedFence.toolCalls.length, 0);
+        assert.match(parsedFence.text, /Tool: terminal\("ls"\)/);
+
+        // Chat mode (toolRegistry = null) must not truncate ordinary JSON objects like {"name": "Alice"}.
+        const chatJson = '下面是一个示例对象：\n{"name": "Alice"}\n说明结束。';
+        assert.equal(parseResponseStream(chatJson, null, true).text, chatJson);
+        assert.equal(parseResponseStream(chatJson, null, false).text, chatJson);
     });
 });

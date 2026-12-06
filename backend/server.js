@@ -43,7 +43,17 @@ const { prepareTurnCheckpoint, createCheckpointRestoreHandler } = require('./ser
 const { deleteDirectoryToTrash } = require('./services/directoryDeletion');
 const { hasUnsafeAbsoluteCd } = require('./services/terminalPaths');
 const { buildCompactAgentPrompt, packMemoryEvidence } = require('./services/smallModelContext');
-const { createToolRegistry, renderToolCatalog, parseToolCalls, parseMcpArguments, normalizeRespondText } = require('./services/agentTools');
+const {
+    createToolRegistry,
+    renderToolCatalog,
+    parseToolCalls,
+    parseMcpArguments,
+    normalizeRespondText,
+    formatToolCallForHistory,
+    stripParsedToolCalls,
+    detectMalformedToolCall,
+    stripLeakedToolSyntax,
+} = require('./services/agentTools');
 const { verifyClaim } = require('./services/claimVerification');
 const { detectChatModeIntent, selectChatHistory } = require('./services/chatModeIntent');
 const { createStoryGlassCard } = require('./services/storyGlassCard');
@@ -64,7 +74,22 @@ const {
     planPptFollowUpOperations,
     applyPptFollowUpPlan,
 } = require('./services/pptFollowUp');
-const { nativeToolsFromRegistry, createNativeCallAccumulator, supportsNativeTools, isToolSchemaRejection, isOllamaToolParseError, appendToolExchange, alignNativeToolHistory, recordDeferredNativeRespond, toOllamaMessage, buildAgentSystemText } = require('./services/nativeToolCalling');
+const {
+    nativeToolsFromRegistry,
+    createNativeCallAccumulator,
+    supportsNativeTools,
+    isToolSchemaRejection,
+    isReasoningContentRejection,
+    isOllamaToolParseError,
+    stripReasoningContentFromMessages,
+    appendToolTurnExchange,
+    appendToolExchange,
+    alignNativeToolHistory,
+    recordDeferredNativeRespond,
+    toOllamaMessage,
+    buildAgentSystemText,
+    DEFERRED_RESPOND_OBSERVATION,
+} = require('./services/nativeToolCalling');
 const { estimateTokenCount, buildBackgroundDigest, truncateToolObservation, compactLoopMessages, createUsageTracker, contextStatusFromUsage } = require('./services/agentContext');
 const {
     AGENT_STOP_SEQUENCES,
@@ -849,32 +874,41 @@ function getAgentContextBudgetTokens(provider = '', model = '', config = {}) {
     const configured = Number(config?.agentContextBudgetTokens || config?.contextBudgetTokens || config?.contextWindowTokens);
     if (Number.isFinite(configured) && configured >= 8000) return Math.floor(configured);
 
+    const providerId = String(provider || '').toLowerCase();
     const modelId = String(model || '').toLowerCase();
-    if (modelId.includes('claude-3-7') || modelId.includes('claude-sonnet-4') || modelId.includes('claude-opus-4')) return 180000;
-    if (modelId.includes('gemini-1.5') || modelId.includes('gemini-2')) return 120000;
+    if (modelId.includes('claude-3-7') || modelId.includes('claude-sonnet-4') || modelId.includes('claude-opus-4') || /claude-(?:sonnet|opus|haiku)-4/.test(modelId)) return 180000;
+    if (modelId.includes('gemini-1.5') || modelId.includes('gemini-2') || modelId.includes('gemini-3')) return 120000;
     if (modelId.includes('gpt-4.1') || modelId.includes('gpt-5') || modelId.includes('o3') || modelId.includes('o4')) return 120000;
-    if (String(provider || '').toLowerCase() === 'ollama') return 32768;
+    if (providerId === 'deepseek' || modelId.includes('deepseek')) return 96000;
+    if (modelId.includes('qwen3') || modelId.includes('kimi') || modelId.includes('glm-4') || modelId.includes('glm-5')) return 96000;
+    if (providerId === 'ollama') return 32768;
     return CONTEXT_DEFAULT_BUDGET_TOKENS;
 }
 
 function serializeMessageForContext(msg = {}, options = {}) {
     const observationLimit = options.observationLimit ?? 500;
+    const nativeTools = Boolean(options.nativeTools);
     let text = msg.content || '';
     if (Array.isArray(msg.parts)) {
         text = msg.parts.map(part => {
             if (part.type === 'text') return part.content || '';
-            if (part.type === 'reasoning') return `<think>${part.content || ''}</think>\n`;
+            if (part.type === 'reasoning') return nativeTools ? '' : `<think>${part.content || ''}</think>\n`;
             let obs = part.observation || '';
             if (obs.length > observationLimit) {
                 obs = `${obs.substring(0, observationLimit)}... [DATA TRUNCATED]`;
             }
+            if (nativeTools) {
+                const toolArgs = (part.data?.args || []).map(arg => JSON.stringify(String(arg ?? '').slice(0, 400))).join(', ');
+                return `[Executed ${part.data?.type || 'tool'}(${toolArgs})${obs ? ` -> ${obs}` : ''}]`;
+            }
             const toolArgs = (part.data?.args || []).map(arg => `"${String(arg ?? '').slice(0, 600).replace(/"/g, '\\"')}"`).join(', ');
             return `Tool: ${part.data?.type || 'unknown'}(${toolArgs})${obs ? `\nObservation: ${obs}` : ''}`;
-        }).join('\n');
+        }).filter(Boolean).join('\n');
     }
     const roleLabel = msg.role === 'user' ? 'User' : msg.role === 'system' ? 'System background' : 'Assistant';
     const pptSummary = msg?.pptData?.steps?.length ? summarizePptDeckForContext(msg.pptData) : '';
-    return [`${roleLabel}: ${text}`, pptSummary, formatSteeringHistory(msg)].filter(Boolean).join('\n\n');
+    const mainLine = nativeTools && msg.role === 'assistant' ? text : `${roleLabel}: ${text}`;
+    return [mainLine, pptSummary, formatSteeringHistory(msg)].filter(Boolean).join('\n\n');
 }
 
 function formatMessagesForContext(messages = [], options = {}) {
@@ -6049,69 +6083,175 @@ function parseStreamingArgs(argsStr) {
     return args;
 }
 
-function parseResponseStream(fullText) {
-    const regex = /(?:^|\n)(?:[`*]*)(?:Tool|工具)[:：]/gi;
-    let match;
-    const toolCallStarts = [];
-    while ((match = regex.exec(fullText)) !== null) {
-        toolCallStarts.push({
-            index: match.index,
-            length: match[0].length
-        });
-    }
+function stripStreamingThoughtAndToolPrefix(text, toolRegistry = null, streaming = false) {
+    let source = String(text || '');
+    // Strip completed `Thought:` / `思考:` blocks preceding tool calls or blank lines.
+    source = source.replace(/(?:^|\n)[ \t]*(?:Thought|思考)[:：][^\n]*(?:\n(?![ \t]*(?:Tool|工具)[:：]|\s*\n)[^\n]*)*(?=\n(?:[ \t]*(?:(?:[-*+]|\d+\.)[ \t]+)?[*_`]*\s*(?:Tool|工具)[:：]|<|\s*\n|$))/gi, '\n');
 
-    let conversationalText = "";
-    const toolCalls = [];
-
-    if (toolCallStarts.length === 0) {
-        // No tool calls yet, the entire text is conversational text
-        conversationalText = fullText;
-        return { text: conversationalText, toolCalls };
-    }
-
-    // Add the text before the first Tool:
-    const textBeforeTool = fullText.substring(0, toolCallStarts[0].index);
-    conversationalText += textBeforeTool;
-
-    for (let i = 0; i < toolCallStarts.length; i++) {
-        const startInfo = toolCallStarts[i];
-        const nextStart = i + 1 < toolCallStarts.length ? toolCallStarts[i + 1].index : fullText.length;
-        const rawCall = fullText.substring(startInfo.index + startInfo.length, nextStart).trim();
-
-        // Parse tool name and args
-        // E.g., name(args)
-        const parenIndex = rawCall.indexOf('(');
-        let name = "";
-        let rawArgs = "";
-        if (parenIndex !== -1) {
-            name = rawCall.substring(0, parenIndex).trim();
-            let argsStr = rawCall.substring(parenIndex + 1);
-            const closeParenIndex = argsStr.lastIndexOf(')');
-            if (closeParenIndex !== -1) {
-                argsStr = argsStr.substring(0, closeParenIndex);
+    if (!streaming) {
+        if (toolRegistry && typeof toolRegistry.has === 'function') {
+            const lines = source.split('\n');
+            const out = [];
+            let inFence = false;
+            let fenceChar = '';
+            let fenceLen = 0;
+            for (const line of lines) {
+                const fenceMatch = /^[ \t]*(`{3,}|~{3,})/.exec(line);
+                if (fenceMatch) {
+                    const ch = fenceMatch[1][0];
+                    const len = fenceMatch[1].length;
+                    if (!inFence) { inFence = true; fenceChar = ch; fenceLen = len; }
+                    else if (ch === fenceChar && len >= fenceLen && /^[ \t]*$/.test(line.slice(fenceMatch[0].length))) { inFence = false; }
+                    out.push(line);
+                    continue;
+                }
+                if (!inFence) {
+                    const bare = /^[ \t]*(?:[-*+][ \t]+)?[*_`]*([\w.:-]+)\s*\(/.exec(line);
+                    if (bare && toolRegistry.has(bare[1].toLowerCase())) {
+                        break;
+                    }
+                    if (toolRegistry && /^[ \t]*\{\s*"(?:name|tool|function)"\s*:/.test(line)) {
+                        break;
+                    }
+                }
+                out.push(line);
             }
-            rawArgs = argsStr.trim();
-        } else {
-            name = rawCall.trim();
+            source = out.join('\n');
         }
+        return source.trimStart();
+    }
 
-        const normalizedName = name.toLowerCase();
+    // While streaming, check if we are inside a fenced code block; never hold back normal code lines.
+    const lines = source.split('\n');
+    let inFence = false;
+    let fenceChar = '';
+    let fenceLen = 0;
+    let holdFromLine = -1;
+    for (let i = 0; i < lines.length; i++) {
+        const line = lines[i];
+        const fenceMatch = /^[ \t]*(`{3,}|~{3,})/.exec(line);
+        if (fenceMatch) {
+            const ch = fenceMatch[1][0];
+            const len = fenceMatch[1].length;
+            if (!inFence) { inFence = true; fenceChar = ch; fenceLen = len; }
+            else if (ch === fenceChar && len >= fenceLen && /^[ \t]*$/.test(line.slice(fenceMatch[0].length))) { inFence = false; }
+            continue;
+        }
+        if (inFence) continue;
+        const bare = /^[ \t]*(?:[-*+][ \t]+)?[*_`]*([\w.:-]+)\s*\(/.exec(line);
+        if (bare && toolRegistry && typeof toolRegistry.has === 'function' && toolRegistry.has(bare[1].toLowerCase())) {
+            holdFromLine = i;
+            break;
+        }
+        if (/^[ \t]*\{\s*"(?:name|tool|function)"\s*:/.test(line)
+            && (toolRegistry || /"(?:arguments|args|parameters|params|input)"\s*:/.test(line))) {
+            holdFromLine = i;
+            break;
+        }
+    }
+    if (holdFromLine >= 0) {
+        source = lines.slice(0, holdFromLine).join('\n');
+    } else if (!inFence) {
+        // Hold back trailing partial `Tool:` / `工具：` / `Thought:` / `思考:` / `Observation:` or partial bare tool name `terminal(`.
+        const lastNl = source.lastIndexOf('\n');
+        const tailLine = source.slice(lastNl + 1);
+        const isPartialPrefix = /^[ \t]*(?:(?:[-*+]|\d+\.)[ \t]+)?[*_`]*\s*(?:T(?:o(?:o(?:l[:：]?)?)?)?|工(?:具[:：]?)?|Th(?:o(?:u(?:g(?:h(?:t[:：]?)?)?)?)?)?|思(?:考[:：]?)?|O(?:b(?:s(?:e(?:r(?:v(?:a(?:t(?:i(?:o(?:n[:：]?)?)?)?)?)?)?)?)?)?)?)\s*$/i.test(tailLine);
+        let isPartialBare = false;
+        if (toolRegistry && typeof toolRegistry.has === 'function') {
+            const m = /^[ \t]*(?:[-*+][ \t]+)?[*_`]*([\w.:-]+)\s*(?:\(|$)/.exec(tailLine);
+            if (m) {
+                const candidate = m[1].toLowerCase();
+                if (toolRegistry.has(candidate) || (candidate.length >= 3 && Array.from(toolRegistry.keys()).some(k => k.startsWith(candidate)))) {
+                    isPartialBare = true;
+                }
+            }
+        }
+        if (isPartialPrefix || isPartialBare) {
+            source = lastNl >= 0 ? source.slice(0, lastNl + 1) : '';
+        }
+    }
+    return source.trimStart();
+}
 
+function parseResponseStream(fullText, toolRegistry = null, streaming = true) {
+    const text = String(fullText || '');
+    const calls = [];
+    const callStarts = [];
+    // Scan while respecting fenced code blocks and quoted strings inside Tool: ...(...)
+    const scanner = /(?:^|\n)([ \t]*(?:(?:[-*+]|\d+\.)[ \t]+)?[*_`]*)(?:Tool|工具)[*_`]*[:：][*_`]*|(^[ \t]*(?:`{3,}|~{3,})[^\n]*)/gmi;
+    let match;
+    while ((match = scanner.exec(text))) {
+        if (match[2]) {
+            const fence = match[2].trim().match(/^(?:`+|~+)/)[0];
+            const closing = new RegExp(`^[ \\t]*${fence[0]}{${fence.length},}[ \\t]*\\r?$`, 'gm');
+            closing.lastIndex = scanner.lastIndex;
+            const end = closing.exec(text);
+            scanner.lastIndex = end ? closing.lastIndex : text.length;
+            continue;
+        }
+        const matchIndex = match.index + (text[match.index] === '\n' ? 1 : 0);
+        const bodyStart = scanner.lastIndex;
+        const rest = text.slice(bodyStart);
+        const openParen = /^\s*([\w.:-]+)\s*\(/.exec(rest);
+        let callEnd = text.length;
+        let name = '';
+        let rawArgs = '';
+        if (openParen) {
+            name = openParen[1];
+            let depth = 1, quote = '', escaped = false;
+            let pos = bodyStart + openParen[0].length;
+            const argsStart = pos;
+            for (; pos < text.length; pos++) {
+                const ch = text[pos];
+                if (quote) {
+                    if (escaped) { escaped = false; continue; }
+                    if (ch === '\\') { escaped = true; continue; }
+                    if (ch === quote) quote = '';
+                } else if (ch === '"' || ch === "'") {
+                    quote = ch;
+                } else if (ch === '(') {
+                    depth += 1;
+                } else if (ch === ')' && --depth === 0) {
+                    break;
+                }
+            }
+            rawArgs = text.slice(argsStart, depth === 0 ? pos : text.length).trim();
+            callEnd = depth === 0 ? pos + 1 : text.length;
+        } else {
+            const nameOnly = /^\s*([\w.:-]+)/.exec(rest);
+            name = nameOnly ? nameOnly[1] : '';
+            const nextLine = text.indexOf('\n', bodyStart);
+            callEnd = nextLine >= 0 ? nextLine : text.length;
+        }
+        scanner.lastIndex = callEnd;
+        callStarts.push({ index: matchIndex, end: callEnd, name, rawArgs, rawCall: text.slice(bodyStart, callEnd).trim() });
+    }
+
+    if (callStarts.length === 0) {
+        return {
+            text: stripStreamingThoughtAndToolPrefix(text, toolRegistry, streaming),
+            toolCalls: [],
+        };
+    }
+
+    const beforeTool = stripStreamingThoughtAndToolPrefix(text.slice(0, callStarts[0].index), toolRegistry, false);
+    const toolCalls = [];
+    const respondSegments = [];
+    for (const call of callStarts) {
+        const normalizedName = String(call.name || '').toLowerCase();
         if (normalizedName === 'respond') {
-            // Parse arguments of respond(...)
-            let parsedText = rawArgs;
+            let parsedText = call.rawArgs;
+            if (/^[\w-]+\s*[:=]/.test(parsedText)) {
+                const named = /^(?:text|content|message|reply|response|answer)\s*[:=]\s*([\s\S]*)$/i.exec(parsedText);
+                if (named) parsedText = named[1].trim();
+            }
             if (parsedText.startsWith('"')) {
                 parsedText = parsedText.substring(1);
-                if (parsedText.endsWith('"')) {
-                    parsedText = parsedText.substring(0, parsedText.length - 1);
-                }
+                if (parsedText.endsWith('"')) parsedText = parsedText.substring(0, parsedText.length - 1);
             } else if (parsedText.startsWith("'")) {
                 parsedText = parsedText.substring(1);
-                if (parsedText.endsWith("'")) {
-                    parsedText = parsedText.substring(0, parsedText.length - 1);
-                }
+                if (parsedText.endsWith("'")) parsedText = parsedText.substring(0, parsedText.length - 1);
             }
-            // Unescape common characters in a single pass before normalizing double-escaped newlines
             parsedText = parsedText.replace(/\\(n|r|t|"|'|\\)/g, (_, ch) => {
                 if (ch === 'n') return '\n';
                 if (ch === 'r') return '\r';
@@ -6119,19 +6259,23 @@ function parseResponseStream(fullText) {
                 return ch;
             });
             parsedText = normalizeRespondText(parsedText);
-
-            conversationalText += parsedText;
+            respondSegments.push(parsedText);
         } else if (normalizedName === 'updatetodo' || normalizedName === 'todo') {
             // Skip todo updates for tool box
-        } else {
+        } else if (normalizedName) {
             toolCalls.push({
                 index: toolCalls.length,
-                name: name,
-                args: parseStreamingArgs(rawArgs),
-                raw: rawCall
+                name: call.name,
+                args: parseStreamingArgs(call.rawArgs),
+                raw: call.rawCall,
             });
         }
     }
+
+    // Do not stream a hallucinated respond(...) preview when real tools are present in the same turn.
+    const conversationalText = toolCalls.length > 0
+        ? beforeTool
+        : beforeTool + respondSegments.join('');
 
     return { text: conversationalText, toolCalls };
 }
@@ -6484,7 +6628,7 @@ async function callLLM(provider, model, ollamaUrl, prompt, config, streamCallbac
             stream: true,
             ...(config?.onUsage ? { stream_options: { include_usage: true } } : {})
         };
-        if (config?.applyThinkingLevel === true && ['openai', 'nvidia', 'deepseek', 'copilot'].includes(provider) && ['low', 'medium', 'high'].includes(config?.thinkingLevel)) {
+        if (config?.applyThinkingLevel === true && ['openai', 'nvidia', 'copilot'].includes(provider) && ['low', 'medium', 'high'].includes(config?.thinkingLevel)) {
             payload.reasoning_effort = config.thinkingLevel;
         }
         if (config?.nativeTools?.length && supportsNativeTools(provider) && provider !== 'anthropic') {
@@ -6531,7 +6675,51 @@ async function callLLM(provider, model, ollamaUrl, prompt, config, streamCallbac
         const finish = () => {
             if (settled) return;
             settled = true;
+            response.data?.destroy?.();
             resolve(fullText);
+        };
+        const processOpenAIFrame = (dataStr) => {
+            if (dataStr === '[DONE]') {
+                finish();
+                return;
+            }
+            try {
+                const json = parseProviderFrame(dataStr);
+                if (!json) return;
+                config?.onUsage?.(json);
+                const choice = json.choices?.[0];
+                if (choice?.finish_reason) {
+                    config?.onFinishReason?.(choice.finish_reason);
+                }
+                const toolCalls = choice?.delta?.tool_calls || choice?.message?.tool_calls || [];
+                if (toolCalls.length > 0) {
+                    config?.onNativeToolCalls?.(toolCalls);
+                }
+
+                const reasoning = choice?.delta?.reasoning_content
+                    || choice?.delta?.reasoning
+                    || (!fullText && (choice?.message?.reasoning_content || choice?.message?.reasoning))
+                    || "";
+                if (reasoning && reasoningCallback) {
+                    reasoningCallback(reasoning);
+                }
+
+                const text = choice?.delta?.content ?? (!fullText ? (choice?.message?.content || "") : "");
+                if (text) {
+                    fullText += text;
+                    if (streamCallback) streamCallback(text);
+                }
+            } catch (e) {
+                if (e.providerError) {
+                    if (!settled) {
+                        settled = true;
+                        reject(e);
+                    }
+                    response.data?.destroy?.();
+                    return;
+                }
+                console.warn('[LLM stream] Ignoring malformed SSE line:', e.message);
+            }
         };
         const lineBuffer = createLineBuffer((line) => {
                 const l = line.trim();
@@ -6559,44 +6747,16 @@ async function callLLM(provider, model, ollamaUrl, prompt, config, streamCallbac
                                 }
                             }
                         } catch (e) {
-                            if (e.providerError) { reject(e); response.data.destroy(); return; }
+                            if (e.providerError) { reject(e); response.data?.destroy?.(); return; }
                             console.warn('[LLM stream] Ignoring malformed Anthropic SSE line:', e.message);
                         }
                     }
                 } else {
                     if (l.startsWith('data:')) {
-                        const dataStr = l.slice(5).trimStart();
-                        if (dataStr === '[DONE]') {
-                            finish();
-                            return;
-                        }
-                        try {
-                            const json = parseProviderFrame(dataStr);
-                            if (!json) return;
-                            config?.onUsage?.(json);
-                            config?.onNativeToolCalls?.(json.choices?.[0]?.delta?.tool_calls || []);
-
-                            const reasoning = json.choices?.[0]?.delta?.reasoning_content || "";
-                            if (reasoning && reasoningCallback) {
-                                reasoningCallback(reasoning);
-                            }
-
-                            const text = json.choices?.[0]?.delta?.content || "";
-                            if (text) {
-                                fullText += text;
-                                if (streamCallback) streamCallback(text);
-                            }
-                        } catch (e) {
-                            if (e.providerError) {
-                                if (!settled) {
-                                    settled = true;
-                                    reject(e);
-                                }
-                                response.data.destroy();
-                                return;
-                            }
-                            console.warn('[LLM stream] Ignoring malformed SSE line:', e.message);
-                        }
+                        processOpenAIFrame(l.slice(5).trimStart());
+                    } else if (l.startsWith('{') && l.endsWith('}')) {
+                        // Handle gateways that ignore `stream: true` and return a single JSON response body.
+                        processOpenAIFrame(l);
                     }
                 }
         });
@@ -9821,6 +9981,7 @@ async function runAgentLoopInWorkspace(res, { message, history, context, provide
     const promptSlimmingEnabled = typeof config?.promptSlimming !== 'undefined' ? config.promptSlimming : isLocal;
     let currentPrompt = "";
 
+    let buildAgentPromptText = null;
     if (videoCall) {
         currentPrompt = `你是正在视频通话的Saki。按需调用工具完成用户请求。你可以自主决定是否展示有帮助的内容，并选择左侧、右侧或两侧同时展示，Saki始终居中；也可只口头回复，不必每次展示或等待用户要求。单侧内容用side:left/right，双侧不同内容用type:layout及left/right；默认替换旧内容，keepOther:true可保留未更新侧，关闭可指定left/right/all。展示内容不限于固定组件：文字、要点、代码、Markdown和混合内容均可；展示正文与简短口头说明可以不同。最终用用户的语言和自然口语简短报告结果。不要念工具过程或添加表情标签。
 ${capabilityProfile}
@@ -9841,11 +10002,13 @@ ${formattedHistory}
 User message: ${message}
 ${context}`;
     } else {
-        currentPrompt = `## Role
+        buildAgentPromptText = (isNative) => `## Role
 ${persona}
 
 ## Thinking Framework
-Before calling tools, always follow this thinking process (output in "Thought:"):
+${isNative
+        ? `Before calling tools, think through your plan step by step internally. NEVER output raw "Thought:", "Tool:", or pseudo-tool markers in visible text:`
+        : `Before calling tools, always follow this thinking process (output in "Thought:"):`}
 1. **Analyze**: What is the core objective?
 2. **Review**: Check previous observations. Did a tool fail? Why?
 3. **Plan**: outline the multi-step strategy.
@@ -9854,7 +10017,7 @@ Before calling tools, always follow this thinking process (output in "Thought:")
 ## Handling Errors & Failures
 - If a tool returns an **Error**, do not apologize excessively.
 - **Analyze the error message** (e.g., "File not found" might mean you are in the wrong directory or used the wrong path).
-- **Pivot**: Try a different tool or command (e.g., use 'listDir' or 'terminal("ls")' to find the correct path).
+- **Pivot**: Try a different tool or command (e.g., use 'listDir' or ${isNative ? "the 'terminal' tool with 'ls'" : "'terminal(\"ls\")'"} to find the correct path).
 - NEVER give up until you have exhausted all logical options.
 
 ## Environment Context
@@ -9877,11 +10040,15 @@ ${capabilityProfile}
 
 ## Tool Usage & Efficiency
 - **Search & Browse Combo**: For complex queries, use \`search\` to find relevant URLs, then use \`browse\` to read the specific content of the most promising ones. This is much more accurate than relying on snippets alone.
-- **Combined Calls**: You can call multiple tools at once. Example: \`Tool: listDir(".") Tool: readFile("package.json")\`.
+${isNative
+        ? `- **Combined Calls**: You can issue multiple structured tool calls in one turn when they are independent.`
+        : `- **Combined Calls**: You can call multiple tools at once. Example: \`Tool: listDir(".") Tool: readFile("package.json")\`.`}
 - **Code Editing**: Use \`editFile\` for range-based updates. It is much faster than overwriting the whole file.
 ${musicEnabled ? '- **Instrumental Music**: If the user asks you to create BGM, a loop, or pure music, prefer `composeMusic` so the user gets an actual MIDI file instead of only a text description.' : ''}
 - **Placeholder Prohibition**: NEVER output placeholder text like \`[uuid]\`, \`{uuid: url}\`, or \`"arg1"\` in a tool call. If you don't have the actual data for an argument yet, WAIT for the previous tool's observation before calling the next one.
-- **Strict Format**: Tool calls MUST be on a new line and start with \`Tool:\`. DO NOT mention tool calls in your conversational text to avoid mis-triggering.
+${isNative
+        ? `- **Strict Calling**: ALWAYS invoke tools through structured tool/function calls. NEVER write \`Tool:\`, XML/DSML tags, or \`toolName(...)\` calls as plain text.`
+        : `- **Strict Format**: Tool calls MUST be on a new line and start with \`Tool:\`. DO NOT mention tool calls in your conversational text to avoid mis-triggering.`}
 - **Terminal**: Use PowerShell compatible commands. For code search, prefer \`rg\` / \`rg --files\` when available; otherwise use \`Get-ChildItem\` and \`Select-String\`.
 - **Terminal Stability**: Terminal commands can time out or be manually skipped by the user. If an observation says a command was skipped, continue with another smaller/faster approach or explain what you can conclude without that output.
 - **Vision**: If images are attached, they are already in your context. Describe them directly; don't try to "read" them as text.
@@ -9925,18 +10092,23 @@ ${musicEnabled ? '- **Instrumental Music**: If the user asks you to create BGM, 
 - Do not install remote skills silently for trivial tasks; inspect first and install only when the benefit is clear.
 
 ## Output Contract
-- In Agent mode, every turn MUST end with either:
+${isNative
+        ? `- In Agent mode, when you need tools, emit structured tool/function calls directly and wait for their results.
+- Once work is complete, either call \`respond\` with your final answer OR output your final user-facing response directly in natural language without any tool call markup.`
+        : `- In Agent mode, every turn MUST end with either:
   1. one or more lines that start with \`Tool:\`
   2. exactly one final \`Tool: respond("...")\`
-- NEVER answer the user directly in plain text outside \`Tool: respond(...)\`.
+- NEVER answer the user directly in plain text outside \`Tool: respond(...)\`.`}
 - NEVER stop after filler text like "我来帮你看看" or "稍等一下". If work is needed, call tools immediately.
 ## Available tools:
 ${toolCatalog}
 
 ## Language Requirement
-- **Thought**: MUST be in Chinese (中文). You must write your internal thoughts and planning in Chinese (中文).
+${isNative
+        ? `- **Response**: MUST be in Chinese (中文), unless the user explicitly uses or asks for another language. Do NOT write \`Thought:\` or \`Tool:\` markers.`
+        : `- **Thought**: MUST be in Chinese (中文). You must write your internal thoughts and planning in Chinese (中文).
 - **Tool**: MUST be in English: \`Tool: tool_name("arg1", ...)\`.
-- **Response**: MUST be in Chinese (中文).
+- **Response**: MUST be in Chinese (中文).`}
 
 ## Conversation History:
 ${formattedHistory}
@@ -9944,42 +10116,42 @@ ${formattedHistory}
 ## Current Task:
 User message: ${message}
 ${context}`;
+        currentPrompt = buildAgentPromptText(nativeToolsEnabled);
     }
 
-    if (approvalDecision?.signature && approvalDecision?.toolName) {
-        const approvedArgs = Array.isArray(approvalDecision.args)
-            ? approvalDecision.args.map(arg => `"${String(arg ?? '').replace(/"/g, '\\"')}"`).join(', ')
-            : '';
-        currentPrompt += `\n\nAPPROVAL UPDATE:
-The user explicitly approved retrying exactly one sensitive action once:
-Tool: ${approvalDecision.toolName}(${approvedArgs})
-Do not expand the scope of this approval. If you still need that exact action, repeat it exactly once.`;
-    }
-
-    if (resumeState && (resumeState.content || (Array.isArray(resumeState.parts) && resumeState.parts.length > 0))) {
-        const partialAssistantText = Array.isArray(resumeState.parts)
-            ? resumeState.parts.map(part => {
-                if (part.type === 'text') return part.content || '';
-                if (part.type === 'reasoning') return `<think>${part.content || ''}</think>\n`;
-                if (part.type === 'action') {
-                    const args = Array.isArray(part.data?.args) ? part.data.args.join(', ') : '';
-                    const observation = part.observation ? `\nObservation: ${String(part.observation).slice(0, 800)}` : '';
-                    return `Tool: ${part.data?.type || 'unknown'}(${args})${observation}`;
-                }
-                return '';
-            }).filter(Boolean).join('\n')
-            : String(resumeState.content || '');
-
-        currentPrompt += `\n\nRESUME INSTRUCTION:
-This turn was interrupted before completion.
-Continue from the existing partial work below instead of starting over.
-Do not repeat text the user has already seen.
-Do not repeat tool calls that already succeeded unless absolutely necessary.
-Finish the remaining work and end with exactly one respond(...) call.
-
-Existing partial assistant work:
-${partialAssistantText || '(empty partial output)'}`;
-    }
+    const formatResumeArg = (arg) => {
+        if (typeof arg === 'string') return JSON.stringify(arg);
+        try { return JSON.stringify(arg); } catch { return JSON.stringify(String(arg ?? '')); }
+    };
+    const buildPromptAddendum = (isNative) => {
+        let addendum = '';
+        if (approvalDecision?.signature && approvalDecision?.toolName) {
+            const approvedArgs = Array.isArray(approvalDecision.args)
+                ? approvalDecision.args.map(formatResumeArg).join(', ')
+                : '';
+            addendum += isNative
+                ? `\n\nAPPROVAL UPDATE:\nThe user explicitly approved retrying once: ${approvalDecision.toolName}(${approvedArgs}).\nDo not expand the scope of this approval. Invoke that exact tool via structured tool calling once if still needed.`
+                : `\n\nAPPROVAL UPDATE:\nThe user explicitly approved retrying exactly one sensitive action once:\nTool: ${approvalDecision.toolName}(${approvedArgs})\nDo not expand the scope of this approval. If you still need that exact action, repeat it exactly once.`;
+        }
+        if (resumeState && (resumeState.content || (Array.isArray(resumeState.parts) && resumeState.parts.length > 0))) {
+            const partialAssistantText = Array.isArray(resumeState.parts)
+                ? resumeState.parts.map(part => {
+                    if (part.type === 'text') return part.content || '';
+                    if (part.type === 'reasoning') return isNative ? '' : `<think>${part.content || ''}</think>\n`;
+                    if (part.type === 'action') {
+                        const args = Array.isArray(part.data?.args) ? part.data.args.map(formatResumeArg).join(', ') : '';
+                        const observation = part.observation ? `\nObservation: ${String(part.observation).slice(0, 800)}` : '';
+                        return isNative
+                            ? `[Completed ${part.data?.type || 'unknown'}(${args})]${observation}`
+                            : `Tool: ${part.data?.type || 'unknown'}(${args})${observation}`;
+                    }
+                    return '';
+                }).filter(Boolean).join('\n')
+                : String(resumeState.content || '');
+            addendum += `\n\nRESUME INSTRUCTION:\nThis turn was interrupted before completion.\nContinue from the existing partial work below instead of starting over.\nDo not repeat text the user has already seen.\nDo not repeat tool calls that already succeeded unless absolutely necessary.\nFinish the remaining work cleanly.\n\nExisting partial assistant work:\n${partialAssistantText || '(empty partial output)'}`;
+        }
+        return addendum;
+    };
 
     const messagesList = [];
 
@@ -9998,18 +10170,20 @@ ${partialAssistantText || '(empty partial output)'}`;
 
             for (const msg of historyContext.recentMessages) {
                 if (msg.role === 'user' || msg.role === 'system') {
-                    messagesList.push({ role: 'user', content: msg.role === 'system' ? serializeMessageForContext(msg) : msg.content });
+                    messagesList.push({ role: 'user', content: msg.role === 'system' ? serializeMessageForContext(msg, { nativeTools: nativeToolsEnabled }) : msg.content });
                 } else if (msg.role === 'assistant') {
-                    messagesList.push({ role: 'assistant', content: serializeMessageForContext(msg) });
+                    const serialized = serializeMessageForContext(msg, { nativeTools: nativeToolsEnabled });
+                    if (serialized) messagesList.push({ role: 'assistant', content: serialized });
                 }
             }
         } else {
             // Uncompressed history
             for (const msg of historyContext.recentMessages) {
                 if (msg.role === 'user' || msg.role === 'system') {
-                    messagesList.push({ role: 'user', content: msg.role === 'system' ? serializeMessageForContext(msg) : msg.content });
+                    messagesList.push({ role: 'user', content: msg.role === 'system' ? serializeMessageForContext(msg, { nativeTools: nativeToolsEnabled }) : msg.content });
                 } else if (msg.role === 'assistant') {
-                    messagesList.push({ role: 'assistant', content: serializeMessageForContext(msg) });
+                    const serialized = serializeMessageForContext(msg, { nativeTools: nativeToolsEnabled });
+                    if (serialized) messagesList.push({ role: 'assistant', content: serialized });
                 }
             }
         }
@@ -10028,17 +10202,19 @@ ${partialAssistantText || '(empty partial output)'}`;
         const partialAssistantText = Array.isArray(resumeState.parts)
             ? resumeState.parts.map(part => {
                 if (part.type === 'text') return part.content || '';
-                if (part.type === 'reasoning') return `<think>${part.content || ''}</think>\n`;
+                if (part.type === 'reasoning') return nativeToolsEnabled ? '' : `<think>${part.content || ''}</think>\n`;
                 if (part.type === 'action') {
-                    const args = Array.isArray(part.data?.args) ? part.data.args.join(', ') : '';
+                    const args = Array.isArray(part.data?.args) ? part.data.args.map(formatResumeArg).join(', ') : '';
                     const observation = part.observation ? `\nObservation: ${String(part.observation).slice(0, 800)}` : '';
-                    return `Tool: ${part.data?.type || 'unknown'}(${args})${observation}`;
+                    return nativeToolsEnabled
+                        ? `[Completed ${part.data?.type || 'unknown'}(${args})]${observation}`
+                        : `Tool: ${part.data?.type || 'unknown'}(${args})${observation}`;
                 }
                 return '';
             }).filter(Boolean).join('\n')
             : String(resumeState.content || '');
 
-        activeTaskContent += `\n\nRESUME INSTRUCTION:\nThis turn was interrupted before completion.\nContinue from the existing partial work below instead of starting over.\nDo not repeat text the user has already seen.\nDo not repeat tool calls that already succeeded unless absolutely necessary.\nFinish the remaining work and end with exactly one respond(...) call.\n\nExisting partial assistant work:\n${partialAssistantText || '(empty partial output)'}`;
+        activeTaskContent += `\n\nRESUME INSTRUCTION:\nThis turn was interrupted before completion.\nContinue from the existing partial work below instead of starting over.\nDo not repeat text the user has already seen.\nDo not repeat tool calls that already succeeded unless absolutely necessary.\nFinish the remaining work cleanly.\n\nExisting partial assistant work:\n${partialAssistantText || '(empty partial output)'}`;
     }
 
     let userTaskPayload = activeTaskContent;
@@ -10063,6 +10239,7 @@ ${partialAssistantText || '(empty partial output)'}`;
     const LOOP_TIME_BUDGET_MS = 15 * 60 * 1000; // 15 minutes
     let invalidStructuredReplyCount = 0;
     let ollamaToolParseFallbackUsed = false;
+    let reasoningPassbackRejected = false;
     const repeatTracker = createRepeatCallTracker();
 
     while (loopCount < maxLoops) {
@@ -10084,7 +10261,10 @@ ${partialAssistantText || '(empty partial output)'}`;
         if (alignedHistory.length !== messagesList.length) {
             messagesList.splice(0, messagesList.length, ...alignedHistory);
         }
-        const systemText = buildAgentSystemText(currentPrompt, nativeToolsEnabled);
+        const rawPrompt = buildAgentPromptText
+            ? `${buildAgentPromptText(nativeToolsEnabled)}${buildPromptAddendum(nativeToolsEnabled)}`
+            : `${currentPrompt}${buildPromptAddendum(nativeToolsEnabled)}`;
+        const systemText = buildAgentSystemText(rawPrompt, nativeToolsEnabled);
         const loopContext = compactLoopMessages(messagesList, {
             systemText, budgetTokens: historyContext.status.budgetTokens, currentTask: message,
         });
@@ -10121,6 +10301,8 @@ ${partialAssistantText || '(empty partial output)'}`;
         let assistantResponse = "";
         let assistantReasoning = "";
         let assistantReasoningStreamed = false;
+        let sawReasoningChunk = false;
+        let finishReason = "";
         const nativeCallAccumulator = nativeToolsFromRegistry(toolRegistry);
         const nativeCalls = createNativeCallAccumulator(nativeCallAccumulator.names);
 
@@ -10148,7 +10330,7 @@ ${partialAssistantText || '(empty partial output)'}`;
             }
 
             // Extract tools & conversational text from the clean text
-            const parsed = parseResponseStream(parsedThoughts.text);
+            const parsed = parseResponseStream(parsedThoughts.text, toolRegistry);
 
             // 2. Stream text delta (excluding potential partial <think>/Tool tags at the end)
             let rawText = parseModelToolMarkup(parsed.text, true).text;
@@ -10177,6 +10359,7 @@ ${partialAssistantText || '(empty partial output)'}`;
             if (aborted) return;
             const cleanContent = String(content || '').replace(/<\/?think>/gi, '');
             if (!cleanContent) return;
+            sawReasoningChunk = true;
             assistantReasoning += cleanContent;
             if (!res.writableEnded) {
                 assistantReasoningStreamed = true;
@@ -10213,7 +10396,7 @@ ${partialAssistantText || '(empty partial output)'}`;
                     ollamaPayload = {
                         model: model || 'llama3',
                         messages: [
-                            { role: 'system', content: buildAgentSystemText(currentPrompt, nativeToolsEnabled) },
+                            { role: 'system', content: typeof systemText === 'string' ? systemText : buildAgentSystemText(currentPrompt, nativeToolsEnabled) },
                             ...messagesList.map((m) => {
                                 if (m.role === 'user' && Array.isArray(m.content) && m.content.some(part => part.type === 'image_url')) {
                                     return {
@@ -10340,11 +10523,11 @@ ${partialAssistantText || '(empty partial output)'}`;
                     max_tokens: 16384,
                     stream_options: { include_usage: true }
                 };
-                if (supportsStopSequences(resolvedModel)) {
+                if (!nativeToolsEnabled && supportsStopSequences(resolvedModel)) {
                     copilotPayload.stop = AGENT_STOP_SEQUENCES;
                 }
 
-                await streamCopilotChat({
+                const copilotResult = await streamCopilotChat({
                     apiToken,
                     payload: copilotPayload,
                     signal: loopAbortController.signal,
@@ -10357,6 +10540,9 @@ ${partialAssistantText || '(empty partial output)'}`;
                         handleReasoningProgress(content);
                     }
                 });
+                if (copilotResult?.finishReason) {
+                    finishReason = copilotResult.finishReason;
+                }
 
                 if (!assistantResponse.trim() && nativeCalls.isEmpty()) {
                     const fallbackText = await fetchCopilotChatOnce({
@@ -10395,7 +10581,18 @@ ${partialAssistantText || '(empty partial output)'}`;
                     model,
                     ollamaUrl,
                     messagesList,
-                    { ...config, systemPrompt: systemText, abortSignal: loopAbortController.signal, applyThinkingLevel: true, agentStopSequences: true, onUsage, nativeTools: nativeToolsEnabled ? nativeCallAccumulator.tools : null, onNativeToolCalls: deltas => nativeCalls.addOpenAI(deltas), onNativeAnthropicEvent: event => nativeCalls.addAnthropic(event) },
+                    {
+                        ...config,
+                        systemPrompt: systemText,
+                        abortSignal: loopAbortController.signal,
+                        applyThinkingLevel: true,
+                        agentStopSequences: !nativeToolsEnabled,
+                        onUsage,
+                        onFinishReason: (reason) => { finishReason = reason || finishReason; },
+                        nativeTools: nativeToolsEnabled ? nativeCallAccumulator.tools : null,
+                        onNativeToolCalls: deltas => nativeCalls.addOpenAI(deltas),
+                        onNativeAnthropicEvent: event => nativeCalls.addAnthropic(event),
+                    },
                     (content) => {
                         handleStreamProgress(content);
                     },
@@ -10405,6 +10602,13 @@ ${partialAssistantText || '(empty partial output)'}`;
                 );
             } catch (err) {
                 if (aborted) return;
+                if (!reasoningPassbackRejected && isReasoningContentRejection(err)) {
+                    reasoningPassbackRejected = true;
+                    stripReasoningContentFromMessages(messagesList);
+                    console.warn(`[Agent] ${provider} rejected reasoning_content in tool history; stripping and retrying.`);
+                    loopCount -= 1;
+                    continue;
+                }
                 if (nativeToolsEnabled && isToolSchemaRejection(err)) {
                     nativeToolsEnabled = false;
                     console.warn(`[Agent] ${provider} rejected native tools; retrying with the text protocol.`);
@@ -10484,24 +10688,62 @@ ${partialAssistantText || '(empty partial output)'}`;
             }
 
             const { hasConflict, filtered: filteredMatches, respondMatches } = partitionRespond(toolMatches);
-            if (hasConflict && usingNativeCalls) {
-                // A dropped respond still needs its own tool result, or the next
-                // provider request is missing a call id and the model assumes it answered.
-                const recorded = recordDeferredNativeRespond(messagesList, provider, respondMatches);
-                // A plain user note after a tool_result is a second user turn and Anthropic rejects it.
-                if (recorded === 0) {
-                    messagesList.push({
-                        role: 'user',
-                        content: 'System Note: respond(...) was NOT executed because it appeared in the same turn as other tool calls. Read the real observations that follow, then call respond(...) in a separate turn.',
-                    });
-                }
-            } else if (hasConflict) {
+            const deferredRespondCount = hasConflict ? respondMatches.length : 0;
+            const deferredNativeResponds = hasConflict && usingNativeCalls ? respondMatches : [];
+            if (hasConflict && !usingNativeCalls) {
                 messagesList.push({
                     role: 'user',
                     content: 'System Note: respond(...) was NOT executed because it appeared in the same turn as other tool calls. Read the real observations that follow, then call respond(...) in a separate turn.',
                 });
             }
-            let nativeAssistantTextUsed = false;
+            const cleanAssistantPreface = stripLeakedToolSyntax(
+                stripParsedToolCalls(
+                    parseResponseStream(extractThoughtsAndText(assistantResponse).text, toolRegistry, false).text,
+                    toolMatches
+                ),
+                toolRegistry
+            ).trim();
+            let syncedPrefaceBeforeAction = false;
+            const turnNativeEntries = [];
+            const turnTextCalls = [];
+            const flushTurnHistory = () => {
+                if (!syncedPrefaceBeforeAction) {
+                    syncedPrefaceBeforeAction = true;
+                    if (!aborted && !res.writableEnded) {
+                        responseTextStream.update(cleanAssistantPreface);
+                    }
+                }
+                if (usingNativeCalls) {
+                    const combinedEntries = [
+                        ...turnNativeEntries,
+                        ...deferredNativeResponds.filter(m => m?.native && m.callId).map(m => ({
+                            match: { ...m, error: m.error || 'deferred-respond' },
+                            observation: m.error ? `Error: ${m.error} ${DEFERRED_RESPOND_OBSERVATION}` : DEFERRED_RESPOND_OBSERVATION,
+                        })),
+                    ];
+                    if (!appendToolTurnExchange(messagesList, provider, {
+                        entries: combinedEntries,
+                        assistantText: cleanAssistantPreface,
+                        reasoningContent: assistantReasoning,
+                        model,
+                        hadReasoningContent: sawReasoningChunk,
+                        disableReasoningPassback: reasoningPassbackRejected,
+                    }) && deferredRespondCount > 0) {
+                        messagesList.push({
+                            role: 'user',
+                            content: 'System Note: respond(...) was NOT executed because it appeared in the same turn as other tool calls. Read the real observations that follow, then call respond(...) in a separate turn.',
+                        });
+                    }
+                    return;
+                }
+                if (turnTextCalls.length > 0) {
+                    const assistantHistoryLine = turnTextCalls.map(({ callLine }) => callLine).join('\n');
+                    messagesList.push({ role: 'assistant', content: assistantHistoryLine });
+                    for (const { observation } of turnTextCalls) {
+                        messagesList.push({ role: 'user', content: `Observation: ${observation}` });
+                    }
+                }
+            };
 
             for (const match of filteredMatches) {
                 if (aborted) return;
@@ -10511,14 +10753,15 @@ ${partialAssistantText || '(empty partial output)'}`;
 
                 const args = match.parsedArgs;
                 const toolDefinition = toolRegistry.get(toolName);
-                const recordObservation = (observation, assistantText = '') => {
-                    const preface = nativeAssistantTextUsed ? '' : assistantText;
-                    if (usingNativeCalls && appendToolExchange(messagesList, provider, { match, observation, assistantText: preface })) {
-                        nativeAssistantTextUsed = true;
+                const recordObservation = (observation, _assistantText = '') => {
+                    if (usingNativeCalls && match?.native && match.callId) {
+                        turnNativeEntries.push({ match, observation });
                         return;
                     }
-                    messagesList.push({ role: 'assistant', content: `Tool: ${toolNameRaw}(${rawArgs})` });
-                    messagesList.push({ role: 'user', content: `Observation: ${observation}` });
+                    turnTextCalls.push({
+                        callLine: formatToolCallForHistory(match, toolDefinition),
+                        observation,
+                    });
                 };
                 if (match.error) {
                     recordObservation(`Error: ${match.error}`);
@@ -10528,6 +10771,7 @@ ${partialAssistantText || '(empty partial output)'}`;
                 const repeatState = repeatTracker.record(toolName, args);
                 if (repeatState.isFatal) {
                     recordObservation(`Error: tool "${toolName}" was called repeatedly with the same arguments too many times. Stop repeating the same call and use respond(...) to answer the user.`);
+                    flushTurnHistory();
                     if (!aborted && !res.writableEnded) {
                         res.write(`data: ${JSON.stringify({ text: `I'm stuck trying the same action (${toolNameRaw}) repeatedly. Could you clarify what you'd like me to do next?` })}\n\n`);
                         currentParts.push({ type: 'text', content: `I'm stuck trying the same action (${toolNameRaw}) repeatedly. Could you clarify what you'd like me to do next?` });
@@ -10600,6 +10844,12 @@ ${partialAssistantText || '(empty partial output)'}`;
                     return;
                 }
 
+                if (!syncedPrefaceBeforeAction) {
+                    syncedPrefaceBeforeAction = true;
+                    if (!aborted && !res.writableEnded) {
+                        responseTextStream.update(cleanAssistantPreface);
+                    }
+                }
                 const actionId = createAgentActionId();
                 const actionPayload = { id: actionId, type: toolNameRaw, args: args };
                 const actionControl = registerAgentAction(actionId, {
@@ -11827,33 +12077,55 @@ ${partialAssistantText || '(empty partial output)'}`;
 
                 recordObservation(logicObservation, assistantResponse);
             }
+            flushTurnHistory();
         } else {
             if (aborted) return;
-            const finalContent = parseModelToolMarkup(extractThoughtsAndText(assistantResponse).text).text
-                .replace(/(?:Thought|思考)[:：]\s*[\s\S]*?(?=(?:Tool|工具)[:：]|$)/i, '').trim();
-            // Plain-text replies that look like a final answer are accepted; only empty output or progress notes are retried.
-            const shouldForceStructuredRetry = (!finalContent || isProgressNote(finalContent)) && invalidStructuredReplyCount < 2;
+            const visibleWithoutThoughts = extractThoughtsAndText(assistantResponse).text;
+            const malformedCall = detectMalformedToolCall(visibleWithoutThoughts, toolRegistry);
+            const cleanedElseText = parseResponseStream(visibleWithoutThoughts, toolRegistry, false).text;
+            const finalContent = parseModelToolMarkup(cleanedElseText).text
+                .replace(/^(?:Thought|思考)\s*[:：]\s*[\s\S]*?(?=\n{2,}|(?:Tool|工具)\s*[:：]|$)/i, '').trim();
+            // Retry on empty output, progress notes, length-truncated responses, or leaked/malformed tool markup.
+            const shouldForceStructuredRetry = (
+                malformedCall.detected
+                || finishReason === 'length'
+                || !finalContent
+                || isProgressNote(finalContent)
+            ) && invalidStructuredReplyCount < 3;
 
             if (shouldForceStructuredRetry) {
                 invalidStructuredReplyCount += 1;
+                // Clear any provisional text that might have flashed before malformed tool markup was caught.
+                responseTextStream.update('');
                 const realtimeReminder = (searchEnabled && isRealtimeTask)
                     ? '\nThis task asks for current/latest information. You must use search(...) and then browse(...) before respond(...).'
                     : '';
-                const invalidOutputPreview = (finalContent || assistantResponse || '').trim().slice(0, 600);
+                const invalidOutputPreview = (finalContent || visibleWithoutThoughts || assistantResponse || '').trim().slice(0, 600);
 
                 const structuredHint = nativeToolsEnabled
-                    ? 'On the next attempt, invoke an available tool via the native function channel, or call respond(text) once the task is complete.'
-                    : 'On the next attempt, output only:\n- one or more lines starting with Tool:\n- or exactly one Tool: respond("...")';
+                    ? 'On the next attempt, invoke tools ONLY via the native function-calling channel (tools). NEVER write Tool:, bare toolName(...), DSML (<｜DSML｜...>), or XML tool markup in plain text, and call respond(text) only when the task is complete.'
+                    : 'On the next attempt, output only:\n- one or more lines starting with Tool: name("arg1", ...)\n- or exactly one Tool: respond("...")';
+                const failureDiagnosis = malformedCall.detected
+                    ? `Your previous output emitted raw/malformed tool syntax (${malformedCall.reason}${malformedCall.toolName ? ` for "${malformedCall.toolName}"` : ''}) in plain text instead of a valid tool call.`
+                    : finishReason === 'length'
+                        ? 'Your previous output was truncated before finishing a valid tool call or respond(...). Emit shorter, focused tool calls (e.g., split scripts or write smaller chunks).'
+                        : 'Your previous output was invalid for Agent mode because it did not contain any valid Tool call.';
                 const systemCorrectionText = `System Correction:
-Your previous output was invalid for Agent mode because it did not contain any Tool call.
-Do not talk to the user directly and do not stop after a progress note.
+${failureDiagnosis}
+Do not talk to the user directly and do not stop after a progress note or leaked tool markup.
 Continue the unfinished task using tools when more inspection is needed, or finish with respond("...") only when the task is actually complete.
 ${structuredHint}
 ${realtimeReminder}
 Previous invalid output:
 ${invalidOutputPreview || '(empty output)'}`;
 
-                messagesList.push({ role: 'assistant', content: assistantResponse });
+                // Store sanitized assistant output when malformed markup leaked so later turns
+                // do not reinforce broken DSML/raw-syntax examples in context.
+                const sanitizedStoredAssistant = stripLeakedToolSyntax(finalContent, toolRegistry).trim();
+                const storedAssistant = malformedCall.detected
+                    ? (sanitizedStoredAssistant || '[Malformed tool call omitted]')
+                    : (assistantResponse || '[Empty output]');
+                messagesList.push({ role: 'assistant', content: storedAssistant });
                 messagesList.push({ role: 'user', content: systemCorrectionText });
                 continue;
             }
@@ -11863,7 +12135,17 @@ ${invalidOutputPreview || '(empty output)'}`;
                 messagesList.push({ role: 'assistant', content: assistantResponse });
                 continue;
             }
-            if (finalContent) {
+            if (malformedCall.detected) {
+                const safeErrPreface = stripLeakedToolSyntax(finalContent, toolRegistry).trim();
+                const errReply = safeErrPreface
+                    ? `${safeErrPreface}\n\n（工具调用格式在多次重试后仍未成功解析，请重试或切换模型/关闭自定义网关干扰。）`
+                    : '（模型多次返回了不完整或无效的工具调用格式，任务未能继续执行，请重试或切换模型。）';
+                currentParts.push({ type: 'text', content: errReply });
+                responseTextStream.update(errReply);
+                if (!res.writableEnded) {
+                    await sendDone('error', { error: malformedCall.reason || 'malformed_tool_call' }, errReply);
+                }
+            } else if (finalContent) {
                 currentParts.push({ type: 'text', content: finalContent });
                 responseTextStream.update(finalContent);
                 if (!res.writableEnded) {
@@ -12294,7 +12576,8 @@ User message: ${message}${context ? `\n${context}` : ''}`;
             }
         }
 
-        let rawText = parseModelToolMarkup(parsedThoughts.text, true).text;
+        const parsedChatStream = parseResponseStream(parsedThoughts.text, null, true);
+        let rawText = parseModelToolMarkup(parsedChatStream.text, true).text;
         const partialTagLen = getTrailingPartialTagLength(rawText);
         if (partialTagLen > 0) {
             rawText = rawText.substring(0, rawText.length - partialTagLen);
@@ -12344,7 +12627,11 @@ User message: ${message}${context ? `\n${context}` : ''}`;
         if (aborted) return;
         const finalThoughts = extractThoughtsAndText(assistantResponse);
         const finalReasoning = finalThoughts.reasoning || assistantReasoning;
-        const finalChatText = parseModelToolMarkup(finalThoughts.text).text;
+        const finalParsedChat = parseResponseStream(finalThoughts.text, null, false);
+        let finalChatText = parseModelToolMarkup(finalParsedChat.text).text;
+        if (!finalChatText && assistantResponse.trim() && !chatCapabilities?.prefixText) {
+            finalChatText = '（模型仅返回了内部标记或无效工具调用，未输出有效正文，请重试。）';
+        }
         responseTextStream.update(finalChatText);
 
         const currentParts = [];

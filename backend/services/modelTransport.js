@@ -2,6 +2,7 @@ const axios = require('axios');
 const http = require('http');
 const https = require('https');
 const { setTimeout: delay } = require('timers/promises');
+const { hydrateAxiosStreamError } = require('./agentLoopUtils');
 const sharedHttpAgent = new http.Agent({ keepAlive: true, maxFreeSockets: 4, scheduling: 'lifo' });
 const sharedHttpsAgent = new https.Agent({ keepAlive: true, maxFreeSockets: 4, scheduling: 'lifo' });
 
@@ -46,9 +47,14 @@ async function postModelStream(url, payload, options = {}, retryOptions = {}) {
             logger.info?.('[Timing] Model response headers', { model: payload?.model, attempt, elapsedMs: Date.now() - startedAt });
             return response;
         } catch (error) {
-            error.response?.data?.destroy?.();
+            const willThrow = options.signal?.aborted || attempt === maxAttempts || !isTransientModelError(error);
+            if (willThrow && !options.signal?.aborted) {
+                await hydrateAxiosStreamError(error);
+            } else {
+                error.response?.data?.destroy?.();
+            }
             cleanup();
-            if (options.signal?.aborted || attempt === maxAttempts || !isTransientModelError(error)) throw error;
+            if (willThrow) throw error;
             logger.warn('[LLM] Connection failed before response; retrying.', { attempt, ...summarizeModelError(error) });
             await delay(Math.min(baseDelayMs * attempt, Math.max(0, deadline - Date.now())), undefined, { signal: options.signal });
         }

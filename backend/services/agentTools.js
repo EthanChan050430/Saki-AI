@@ -168,6 +168,19 @@ function splitArguments(raw, decode = true) {
     return args;
 }
 
+function hasUnclosedInlineQuote(prefix = '') {
+    let inDouble = false;
+    let inChineseDouble = false;
+    let escaped = false;
+    for (const ch of String(prefix || '')) {
+        if (escaped) { escaped = false; continue; }
+        if (ch === '\\') { escaped = true; continue; }
+        if (ch === '"') inDouble = !inDouble;
+        else if (ch === '“') inChineseDouble = true;
+        else if (ch === '”') inChineseDouble = false;
+    }
+    return inDouble || inChineseDouble;
+}
 function parseTagAttributes(raw = '') {
     const attrs = Object.create(null);
     for (const attr of String(raw || '').matchAll(/([\w-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/g)) {
@@ -176,40 +189,173 @@ function parseTagAttributes(raw = '') {
     return attrs;
 }
 
+const DSML_PARAM_RE = /<\s*(?:\||｜|\s)*DSML(?:\||｜|\s)*parameter\b([^>]*)>([\s\S]*?)<\/\s*(?:\||｜|\s)*DSML(?:\||｜|\s)*parameter\s*>/gi;
+const DSML_PARAM_OPEN_RE = /<\s*(?:\||｜|\s)*DSML(?:\||｜|\s)*parameter\b/i;
+const XML_PARAM_RE = /<parameter\b([^>]*)>([\s\S]*?)<\/parameter\s*>/gi;
+const XML_PARAM_OPEN_RE = /<parameter\b/i;
+const ARG_VALUE_PARAM_RE = /([\w-]+)\s*[:=]\s*<arg_value>([\s\S]*?)<\/arg_value>/gi;
+const OPTIONAL_TOOL_PARAMS = new Set(['startLine', 'endLine', 'chunkLines', 'timeoutSeconds', 'limit', 'offset', 'includeIgnored', 'expectedHash', 'occurrence', 'width', 'height', 'bars', 'duration', 'aspectRatio', 'resolution']);
+
+function parseDsmlParameterBody(body, tool, { xml = false } = {}) {
+    const values = Object.create(null);
+    const paramRe = new RegExp(xml ? XML_PARAM_RE.source : DSML_PARAM_RE.source, 'gi');
+    let paramMatch;
+    let count = 0;
+    let lastEnd = 0;
+    while ((paramMatch = paramRe.exec(body))) {
+        lastEnd = paramRe.lastIndex;
+        const pAttrs = parseTagAttributes(paramMatch[1]);
+        const pName = String(pAttrs.name || '').trim();
+        if (!pName) continue;
+        let val = paramMatch[2];
+        if (tool.mcp && pAttrs.string === 'false') {
+            try { val = JSON.parse(val); } catch { /* Keep raw string for parseMcpArguments. */ }
+        }
+        values[pName] = val;
+        count += 1;
+    }
+    const hasUnclosedParam = (xml ? XML_PARAM_OPEN_RE : DSML_PARAM_OPEN_RE).test(body.slice(lastEnd));
+    const parsedArgs = tool.mcp
+        ? [JSON.stringify(values)]
+        : tool.params.map(param => (Object.hasOwn(values, param) ? String(values[param]) : ''));
+    const missingRequired = !tool.mcp && tool.params
+        .filter(param => !OPTIONAL_TOOL_PARAMS.has(param))
+        .some(param => !Object.hasOwn(values, param) || !String(values[param] ?? '').trim());
+    return { parsedArgs, count, lastEnd, hasUnclosedParam, missingRequired };
+}
+
 function parseDsmlCalls(text, registry, ignoredRanges, callRanges) {
-    if (!/DSML/i.test(text)) return [];
-    const invokeRe = /<\s*(?:\||｜|\s)*DSML(?:\||｜|\s)*invoke\b([^>]*)>([\s\S]*?)<\/\s*(?:\||｜|\s)*DSML(?:\||｜|\s)*invoke\s*>/gi;
-    const paramRe = /<\s*(?:\||｜|\s)*DSML(?:\||｜|\s)*parameter\b([^>]*)>([\s\S]*?)<\/\s*(?:\||｜|\s)*DSML(?:\||｜|\s)*parameter\s*>/gi;
+    if (!/DSML|<invoke\b/i.test(text)) return [];
     const results = [];
     let match;
-    while ((match = invokeRe.exec(text))) {
+
+    if (/DSML/i.test(text)) {
+        const invokeRe = /<\s*(?:\||｜|\s)*DSML(?:\||｜|\s)*invoke\b([^>]*)>([\s\S]*?)<\/\s*(?:\||｜|\s)*DSML(?:\||｜|\s)*invoke\s*>/gi;
+        while ((match = invokeRe.exec(text))) {
+            const start = match.index;
+            const end = invokeRe.lastIndex;
+            if (ignoredRanges.some(([from, to]) => start >= from && start < to)) continue;
+            if (callRanges.some(([from, to]) => start >= from && end <= to)) continue;
+            const attrs = parseTagAttributes(match[1]);
+            const tool = registry.get(String(attrs.name || '').toLowerCase());
+            if (!tool) continue;
+
+            const body = match[2] || '';
+            const { parsedArgs } = parseDsmlParameterBody(body, tool);
+            callRanges.push([start, end]);
+            results.push({ name: tool.name, rawArgs: body, parsedArgs, start, end, source: 'dsml' });
+        }
+
+        // Recover hybrid paren + DSML parameter calls (e.g. `terminal(<｜DSML｜parameter ...>...</｜DSML｜parameter>`)
+        // even when the closing `)` was omitted or replaced by `</｜DSML｜invoke>`.
+        const hybridStartRe = /(?:^|\n)[ \t]*(?:(?:Tool|工具)[:：][ \t]*)?([\w.:-]+)\s*\(\s*(?=<\s*(?:\||｜|\s)*DSML(?:\||｜|\s)*parameter\b)/gi;
+        while ((match = hybridStartRe.exec(text))) {
+            const prefixNewline = match[0].startsWith('\n') ? 1 : 0;
+            const start = match.index + prefixNewline;
+            if (ignoredRanges.some(([from, to]) => start >= from && start < to)) continue;
+            if (callRanges.some(([from, to]) => start >= from && start < to)) continue;
+            const tool = registry.get(String(match[1] || '').toLowerCase());
+            if (!tool) continue;
+
+            let cursor = hybridStartRe.lastIndex;
+            const bodyStart = cursor;
+            const paramPrefixRe = /^[\s,]*(<\s*(?:\||｜|\s)*DSML(?:\||｜|\s)*parameter\b[^>]*>[\s\S]*?<\/\s*(?:\||｜|\s)*DSML(?:\||｜|\s)*parameter\s*>)/i;
+            let paramCount = 0;
+            while (cursor < text.length) {
+                const pMatch = paramPrefixRe.exec(text.slice(cursor));
+                if (!pMatch) break;
+                cursor += pMatch[0].length;
+                paramCount += 1;
+            }
+            if (paramCount === 0) continue;
+            const body = text.slice(bodyStart, cursor);
+            // Do not execute if another parameter started right after and was truncated mid-stream.
+            const trailing = text.slice(cursor);
+            if (/^[\s,]*<\s*(?:\||｜|\s)*DSML(?:\||｜|\s)*parameter\b/i.test(trailing)) continue;
+            const closeTail = /^[\s,]*(?:\)|<\/\s*(?:\||｜|\s)*DSML(?:\||｜|\s)*(?:invoke|function_calls|tool_calls|calls)\s*>)+/i.exec(trailing);
+            const end = cursor + (closeTail ? closeTail[0].length : 0);
+            const { parsedArgs, missingRequired } = parseDsmlParameterBody(body, tool);
+            if (missingRequired) continue;
+            callRanges.push([start, end]);
+            results.push({ name: tool.name, rawArgs: body, parsedArgs, start, end, source: 'dsml' });
+        }
+
+        // Recover an unclosed trailing `<｜DSML｜invoke name="...">` only when every parameter is complete.
+        const openInvokeRe = /<\s*(?:\||｜|\s)*DSML(?:\||｜|\s)*invoke\b([^>]*)>/gi;
+        while ((match = openInvokeRe.exec(text))) {
+            const start = match.index;
+            if (ignoredRanges.some(([from, to]) => start >= from && start < to)) continue;
+            if (callRanges.some(([from, to]) => start >= from && start < to)) continue;
+            const attrs = parseTagAttributes(match[1]);
+            const tool = registry.get(String(attrs.name || '').toLowerCase());
+            if (!tool) continue;
+            const body = text.slice(openInvokeRe.lastIndex);
+            if (/<\/\s*(?:\||｜|\s)*DSML(?:\||｜|\s)*invoke\s*>/i.test(body)) continue;
+            const { parsedArgs, count, hasUnclosedParam, missingRequired } = parseDsmlParameterBody(body, tool);
+            if ((tool.params.length > 0 && count === 0) || hasUnclosedParam || missingRequired) continue;
+            const end = text.length;
+            callRanges.push([start, end]);
+            results.push({ name: tool.name, rawArgs: body, parsedArgs, start, end, source: 'dsml' });
+        }
+    }
+
+    // Plain XML `<invoke name="..."><parameter name="...">...</parameter></invoke>` without DSML prefix.
+    const plainInvokeRe = /<invoke\b([^>]*)>([\s\S]*?)<\/invoke\s*>/gi;
+    while ((match = plainInvokeRe.exec(text))) {
         const start = match.index;
-        const end = invokeRe.lastIndex;
+        const end = plainInvokeRe.lastIndex;
         if (ignoredRanges.some(([from, to]) => start >= from && start < to)) continue;
         if (callRanges.some(([from, to]) => start >= from && end <= to)) continue;
         const attrs = parseTagAttributes(match[1]);
         const tool = registry.get(String(attrs.name || '').toLowerCase());
         if (!tool) continue;
-
         const body = match[2] || '';
-        const values = Object.create(null);
-        paramRe.lastIndex = 0;
-        let paramMatch;
-        while ((paramMatch = paramRe.exec(body))) {
-            const pAttrs = parseTagAttributes(paramMatch[1]);
-            const pName = String(pAttrs.name || '').trim();
-            if (!pName) continue;
-            let val = paramMatch[2];
-            if (tool.mcp && pAttrs.string === 'false') {
-                try { val = JSON.parse(val); } catch { /* Keep raw string for parseMcpArguments. */ }
-            }
-            values[pName] = val;
-        }
-        const parsedArgs = tool.mcp
-            ? [JSON.stringify(values)]
-            : tool.params.map(param => (Object.hasOwn(values, param) ? String(values[param]) : ''));
+        const { parsedArgs, count } = parseDsmlParameterBody(body, tool, { xml: true });
+        if (tool.params.length > 0 && count === 0 && !attrs[tool.params[0]]) continue;
+        const fallbackArgs = count > 0
+            ? parsedArgs
+            : tool.params.map(param => attrs[param] ?? (param === tool.bodyParam ? body : ''));
         callRanges.push([start, end]);
-        results.push({ name: tool.name, rawArgs: body, parsedArgs, end });
+        results.push({ name: tool.name, rawArgs: body, parsedArgs: fallbackArgs, start, end, source: 'xml-invoke' });
+    }
+
+    return results;
+}
+
+function parseDeepSeekTokenCalls(text, registry, ignoredRanges, callRanges) {
+    if (!/<\s*(?:\||｜)\s*tool(?:▁|_|\s)*call(?:▁|_|\s)*begin/i.test(text)) return [];
+    const callRe = /<\s*(?:\||｜)\s*tool(?:▁|_|\s)*call(?:▁|_|\s)*begin\s*(?:\||｜)\s*>([\s\S]*?)<\s*(?:\||｜)\s*tool(?:▁|_|\s)*call(?:▁|_|\s)*end\s*(?:\||｜)\s*>/gi;
+    const results = [];
+    let match;
+    while ((match = callRe.exec(text))) {
+        const start = match.index;
+        const end = callRe.lastIndex;
+        if (ignoredRanges.some(([from, to]) => start >= from && start < to)) continue;
+        if (callRanges.some(([from, to]) => start >= from && end <= to)) continue;
+        const inner = String(match[1] || '').trim();
+        const header = /^(?:function\s*<\s*(?:\||｜)\s*tool(?:▁|_|\s)*sep\s*(?:\||｜)\s*>)?\s*([\w.:-]+)\s*(?:<\s*(?:\||｜)\s*tool(?:▁|_|\s)*sep\s*(?:\||｜)\s*>)?\s*([\s\S]*)$/i.exec(inner);
+        if (!header) continue;
+        const tool = registry.get(String(header[1] || '').toLowerCase());
+        if (!tool) continue;
+        let payload = String(header[2] || '').trim();
+        const fenced = /^```(?:json)?\s*([\s\S]*?)\s*```$/i.exec(payload);
+        if (fenced) payload = fenced[1].trim();
+        callRanges.push([start, end]);
+        try {
+            const obj = payload ? JSON.parse(payload) : {};
+            if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
+                throw new Error('Tool arguments must be a JSON object.');
+            }
+            const parsedArgs = tool.mcp
+                ? [JSON.stringify(obj)]
+                : tool.params.map(param => {
+                    const value = obj[param];
+                    return value === undefined || value === null ? '' : (typeof value === 'string' ? value : JSON.stringify(value));
+                });
+            results.push({ name: tool.name, rawArgs: JSON.stringify(obj), parsedArgs, start, end, source: 'deepseek-token' });
+        } catch (error) {
+            results.push({ name: tool.name, rawArgs: payload, parsedArgs: [], error: `Invalid tool arguments: ${error.message}`, start, end, source: 'deepseek-token' });
+        }
     }
     return results;
 }
@@ -220,7 +366,7 @@ function parseToolCalls(response, registry) {
     const calls = [];
     const callRanges = [];
     const ignoredRanges = [];
-    const startPattern = /(?:(?:Tool|工具)[:：]\s*([\w.:-]+)\s*\(|^\s*([\w.:-]+)\s*\(|<([\w.:-]+)(?:\s+([^>]*))?>)|(^[ \t]*(?:`{3,}|~{3,})[^\n]*)/gmi;
+    const startPattern = /(?:(?:Tool|工具)[*_`]*[:：][*_`]*\s*([\w.:-]+)\s*\(|^\s*([\w.:-]+)\s*\(|<([\w.:-]+)(?:\s+([^>]*))?>)|(^[ \t]*(?:`{3,}|~{3,})[^\n]*)/gmi;
     let match;
     while ((match = startPattern.exec(text))) {
         if (match[5]) {
@@ -240,7 +386,10 @@ function parseToolCalls(response, registry) {
         }
         const lineStart = text.lastIndexOf('\n', match.index - 1) + 1;
         const prefixStart = Math.max(lineStart, calls.length ? calls[calls.length - 1].end : 0);
-        if (text.slice(prefixStart, match.index).trim()) continue;
+        const linePrefix = text.slice(prefixStart, match.index);
+        const isMarkdownToolPrefix = Boolean(match[1]) && /^[ \t]*(?:(?:[-*+]|\d+\.)[ \t]+)?[*_`]*$/.test(linePrefix);
+        const isUnquotedXmlTag = Boolean(match[3]) && !hasUnclosedInlineQuote(linePrefix);
+        if (linePrefix.trim() && !isMarkdownToolPrefix && !isUnquotedXmlTag) continue;
         let name = match[1] || match[2], rawArgs = '', parsedArgs;
         if (name) {
             let depth = 1, quote = '', escaped = false, end = startPattern.lastIndex;
@@ -268,14 +417,73 @@ function parseToolCalls(response, registry) {
                 attrs[attr[1]] = attr[2] ?? attr[3] ?? attr[4];
             }
             name = /^(?:tool_call|call)$/i.test(tag) ? attrs.name : tag.replace(/^call:/i, '');
-            const tool = registry.get(String(name || '').toLowerCase());
             const body = text.slice(startPattern.lastIndex, end);
             startPattern.lastIndex = end + endTag.length;
+            const trimmedBody = body.trim();
+            if (!name && /^tool_?call$/i.test(tag) && trimmedBody.startsWith('{')) {
+                try {
+                    const obj = JSON.parse(trimmedBody);
+                    const candidateName = obj?.name || obj?.function?.name || obj?.tool;
+                    const candidateTool = registry.get(String(candidateName || '').toLowerCase());
+                    if (candidateTool) {
+                        const rawObjArgs = obj.arguments ?? obj.parameters ?? obj.input ?? obj.args ?? obj.function?.arguments ?? {};
+                        const argObj = typeof rawObjArgs === 'string' ? JSON.parse(rawObjArgs) : rawObjArgs;
+                        if (!argObj || typeof argObj !== 'object' || Array.isArray(argObj)) {
+                            throw new Error('Tool arguments must be a JSON object.');
+                        }
+                        name = candidateTool.name;
+                        rawArgs = JSON.stringify(argObj);
+                        parsedArgs = candidateTool.mcp
+                            ? [JSON.stringify(argObj)]
+                            : candidateTool.params.map(param => {
+                                const value = param === 'text' && candidateTool.name === 'respond'
+                                    ? (argObj.text ?? argObj.content ?? argObj.message ?? argObj.reply ?? argObj.response ?? argObj.answer)
+                                    : argObj[param];
+                                return value === undefined || value === null ? '' : (typeof value === 'string' ? value : JSON.stringify(value));
+                            });
+                    }
+                } catch {
+                    // Leave unparsed so malformed tool markup recovery can catch it cleanly.
+                }
+            } else if (!name && /^tool_?call$/i.test(tag)) {
+                const bodyCall = /^\s*([\w.:-]+)\s*\(([\s\S]*)\)\s*$/.exec(trimmedBody);
+                if (bodyCall) {
+                    const candidateTool = registry.get(String(bodyCall[1] || '').toLowerCase());
+                    if (candidateTool && candidateTool.name !== 'search') {
+                        const inner = bodyCall[2];
+                        if (/<arg_value>/i.test(inner)) {
+                            const values = Object.create(null);
+                            for (const m of inner.matchAll(ARG_VALUE_PARAM_RE)) {
+                                values[m[1]] = m[2];
+                            }
+                            if (Object.keys(values).length > 0) {
+                                name = candidateTool.name;
+                                rawArgs = inner;
+                                parsedArgs = candidateTool.mcp
+                                    ? [JSON.stringify(values)]
+                                    : candidateTool.params.map(param => (Object.hasOwn(values, param) ? String(values[param]) : ''));
+                            }
+                        } else {
+                            name = candidateTool.name;
+                            rawArgs = inner;
+                        }
+                    }
+                }
+            }
+            const tool = registry.get(String(name || '').toLowerCase());
             if (!tool) continue;
-            parsedArgs = tool.mcp && body.trim() ? [body.trim()] : tool.params.map(param => attrs[param] ?? (param === tool.bodyParam ? body : ''));
+            if (!parsedArgs && rawArgs === '') {
+                parsedArgs = tool.mcp && trimmedBody ? [trimmedBody] : tool.params.map(param => attrs[param] ?? (param === tool.bodyParam ? body : ''));
+            }
         }
         const tool = registry.get(String(name || '').toLowerCase());
         if (!tool) continue;
+        if (!parsedArgs && DSML_PARAM_OPEN_RE.test(rawArgs)) {
+            const dsmlParsed = parseDsmlParameterBody(rawArgs, tool);
+            if (dsmlParsed.count > 0 && !dsmlParsed.hasUnclosedParam && !dsmlParsed.missingRequired) {
+                parsedArgs = dsmlParsed.parsedArgs;
+            }
+        }
         callRanges.push([match.index, startPattern.lastIndex]);
         try {
             const args = parsedArgs || splitArguments(rawArgs);
@@ -287,7 +495,9 @@ function parseToolCalls(response, registry) {
                 for (const arg of rawTokens) {
                     const separator = arg.search(/[:=]/);
                     const key = arg.slice(0, separator).trim();
-                    const target = key;
+                    const target = tool.name === 'respond' && ['content', 'message', 'reply', 'response', 'answer'].includes(key) && !tool.params.includes(key)
+                        ? 'text'
+                        : key;
                     if (!tool.params.includes(target) || Object.hasOwn(values, target)) {
                         throw new Error(`Unknown or repeated argument: ${key}`);
                     }
@@ -295,23 +505,342 @@ function parseToolCalls(response, registry) {
                 }
                 resolvedArgs = tool.params.map(param => values[param] ?? '');
             }
-            calls.push({ name: tool.name, rawArgs, parsedArgs: resolvedArgs, end: startPattern.lastIndex });
+            calls.push({ name: tool.name, rawArgs, parsedArgs: resolvedArgs, start: match.index, end: startPattern.lastIndex });
         } catch (error) {
-            calls.push({ name: tool.name, rawArgs, parsedArgs: [], error: error.message, end: startPattern.lastIndex });
+            calls.push({ name: tool.name, rawArgs, parsedArgs: [], error: error.message, start: match.index, end: startPattern.lastIndex });
         }
     }
     for (const dsmlCall of parseDsmlCalls(text, registry, ignoredRanges, callRanges)) {
         calls.push(dsmlCall);
+    }
+    for (const dsTokenCall of parseDeepSeekTokenCalls(text, registry, ignoredRanges, callRanges)) {
+        calls.push(dsTokenCall);
     }
     if (!registry.has('search')) return calls.sort((a, b) => a.end - b.end);
     const taggedSearches = parseModelToolMarkup(text).searches;
     const queries = new Set(calls.filter(call => call.name === 'search').map(call => call.parsedArgs[0]));
     for (const { query, start, end } of taggedSearches) {
         if (callRanges.some(([from, to]) => start >= from && end <= to)) continue;
-        if (!queries.has(query)) calls.push({ name: 'search', rawArgs: query, parsedArgs: [query], end });
+        if (!queries.has(query)) calls.push({ name: 'search', rawArgs: query, parsedArgs: [query], start, end });
         queries.add(query);
     }
     return calls.sort((a, b) => a.end - b.end);
+}
+
+// Format executed text-mode tool calls canonically so raw DSML/XML tags never pollute
+// assistant conversation history and teach the model broken hybrid syntax on later steps.
+function formatToolCallForHistory(match, toolDefinition) {
+    const toolName = String(match?.name || toolDefinition?.name || 'unknown');
+    if (match?.error) {
+        const sanitized = String(match.rawArgs || '')
+            .replace(/<\/?\s*(?:\||｜|\s)*DSML[^>]*>/gi, '')
+            .replace(/<\s*(?:\||｜)\s*tool(?:▁|_|\s)*[^>]*>/gi, '')
+            .replace(/<\/?(?:tool_?call|function_calls?|invoke|call(?::[\w.:-]+)?|parameter|arg_value)\b[^>]*>/gi, '')
+            .trim()
+            .slice(0, 600);
+        return `Tool: ${toolName}(${sanitized})`;
+    }
+    const parsedArgs = Array.isArray(match?.parsedArgs) ? match.parsedArgs : [];
+    if (toolDefinition?.mcp) {
+        return `Tool: ${toolName}(${parsedArgs[0] || '{}'})`;
+    }
+    let lastNonEmpty = parsedArgs.length - 1;
+    while (lastNonEmpty >= 0 && String(parsedArgs[lastNonEmpty] ?? '') === '') {
+        lastNonEmpty -= 1;
+    }
+    const serialized = parsedArgs
+        .slice(0, lastNonEmpty + 1)
+        .map(arg => JSON.stringify(String(arg ?? '')))
+        .join(', ');
+    return `Tool: ${toolName}(${serialized})`;
+}
+
+function stripParsedToolCalls(text, calls = []) {
+    const source = String(text || '');
+    const ranges = (Array.isArray(calls) ? calls : [])
+        .filter(call => Number.isInteger(call?.start) && Number.isInteger(call?.end) && call.end > call.start)
+        .sort((a, b) => a.start - b.start);
+    if (ranges.length === 0) return source;
+    let out = '';
+    let cursor = 0;
+    for (const { start, end } of ranges) {
+        if (start > cursor) out += source.slice(cursor, start);
+        if (end > cursor) cursor = end;
+    }
+    if (cursor < source.length) out += source.slice(cursor);
+    return out;
+}
+
+function stripProtectedSpans(text = '') {
+    let source = String(text || '');
+    // Strip <think>...</think> (including unclosed trailing <think>).
+    source = source.replace(/<think>[\s\S]*?(?:<\/think>|$)/gi, '\n');
+    // Strip fenced code blocks and inline code spans so prose examples are never flagged.
+    source = source.replace(REAL_FENCED_BLOCK_RE, '\n');
+    source = source.replace(/(?:^|\n)[ \t]*(?:`{3,}|~{3,})[^\n]*[\s\S]*$/g, '\n');
+    source = source.replace(INLINE_CODE_SPAN_RE, ' ');
+    return source;
+}
+
+function detectStandaloneJsonToolCall(text, registry) {
+    const trimmed = String(text || '').trim();
+    if (!trimmed.includes('{')) return null;
+    for (let i = 0; i < trimmed.length; i++) {
+        if (trimmed[i] !== '{') continue;
+        // Only inspect `{` at the start of a line to avoid scanning large JSON prose payloads.
+        if (i > 0 && trimmed[i - 1] !== '\n') continue;
+        let depth = 0, quoted = false, escaped = false;
+        let j = i;
+        for (; j < trimmed.length; j++) {
+            const ch = trimmed[j];
+            if (quoted) {
+                if (escaped) escaped = false;
+                else if (ch === '\\') escaped = true;
+                else if (ch === '"') quoted = false;
+            } else if (ch === '"') quoted = true;
+            else if (ch === '{') depth += 1;
+            else if (ch === '}' && --depth === 0) break;
+        }
+        if (depth === 0) {
+            try {
+                const obj = JSON.parse(trimmed.slice(i, j + 1));
+                const rawName = obj?.name || obj?.tool || obj?.function?.name;
+                const hasArgsField = Object.hasOwn(obj || {}, 'arguments')
+                    || Object.hasOwn(obj || {}, 'parameters')
+                    || Object.hasOwn(obj || {}, 'args')
+                    || Object.hasOwn(obj || {}, 'input')
+                    || Object.hasOwn(obj?.function || {}, 'arguments');
+                const tool = rawName ? registry.get(String(rawName).toLowerCase()) : null;
+                if (tool && hasArgsField) {
+                    return { detected: true, toolName: tool.name, reason: 'raw_json_tool_call' };
+                }
+            } catch {
+                // Ignore non-JSON braces.
+            }
+        } else {
+            const partialName = /"(?:name|tool)"\s*:\s*"([\w.:-]+)"/i.exec(trimmed.slice(i))?.[1];
+            const tool = partialName ? registry.get(partialName.toLowerCase()) : null;
+            if (tool && /"(?:arguments|parameters|args|input)"\s*:/i.test(trimmed.slice(i))) {
+                return { detected: true, toolName: tool.name, reason: 'truncated_json_tool_call' };
+            }
+        }
+    }
+    return null;
+}
+
+// Detect leaked, truncated, or malformed tool-call attempts that parseToolCalls could not execute,
+// so the agent loop can recover cleanly instead of dumping raw tool syntax as the final answer.
+function detectMalformedToolCall(response, registry) {
+    if (!registry || typeof registry.get !== 'function') {
+        return { detected: false, toolName: '', reason: '' };
+    }
+    const rawWithoutThink = String(response || '').replace(/<think>[\s\S]*?(?:<\/think>|$)/gi, '').trim();
+    const stripped = stripProtectedSpans(response);
+    const trimmed = stripped.trim();
+
+    if (/<\s*\/?\s*(?:\||｜|\s)*DSML(?:\||｜|\s)*(?:function_calls|tool_calls?|calls?|invoke|parameter|result|outputs?)\b/i.test(stripped)) {
+        const invokeName = /DSML(?:\||｜|\s)*invoke\b[^>]*\bname\s*=\s*["']?([\w.:-]+)["']?/i.exec(stripped)?.[1]
+            || /(?:^|\n)[ \t]*(?:(?:Tool|工具)[:：][ \t]*)?([\w.:-]+)\s*\(\s*<\s*(?:\||｜|\s)*DSML/i.exec(stripped)?.[1]
+            || '';
+        return { detected: true, toolName: invokeName, reason: 'malformed_dsml' };
+    }
+
+    if (/<\s*(?:\||｜)\s*tool(?:▁|_|\s)*(?:calls?(?:▁|_|\s)*(?:begin|end)|outputs?(?:▁|_|\s)*(?:begin|end)|sep)\s*(?:\||｜)\s*>/i.test(stripped)) {
+        const tokenName = /tool(?:▁|_|\s)*call(?:▁|_|\s)*begin\s*(?:\||｜)\s*>(?:function\s*<\s*(?:\||｜)\s*tool(?:▁|_|\s)*sep\s*(?:\||｜)\s*>)?\s*([\w.:-]+)/i.exec(stripped)?.[1] || '';
+        return { detected: true, toolName: tokenName, reason: 'malformed_deepseek_tool_markup' };
+    }
+
+    if (/<\/?(?:tool_?call|function_calls?|tool_use|tool_code|arg_value)\b[^>]*>/i.test(stripped)
+        || /<\/?(?:invoke|call(?::[\w.:-]+)?)\b[^>]*>/i.test(stripped) && (/<parameter\b/i.test(stripped) || /\bname\s*=|<call:/i.test(stripped))
+        || /<parameter\b[^>]*\bname\s*=/i.test(stripped)) {
+        const jsonName = /<(?:tool_?call|function_calls?|invoke|call)\b[^>]*>[\s\S]*?"name"\s*:\s*"([\w.:-]+)"/i.exec(stripped)?.[1]
+            || /<(?:tool_?call|invoke|call)\b[^>]*\bname\s*=\s*["']?([\w.:-]+)["']?/i.exec(stripped)?.[1]
+            || /<call:([\w.:-]+)/i.exec(stripped)?.[1]
+            || /<tool_?call\b[^>]*>\s*([\w.:-]+)\s*\(/i.exec(stripped)?.[1]
+            || '';
+        return { detected: true, toolName: jsonName, reason: 'malformed_tool_markup' };
+    }
+
+    const jsonTool = detectStandaloneJsonToolCall(stripped, registry);
+    if (jsonTool) return jsonTool;
+
+    // Check explicit `(?:Tool|工具): registeredName` anywhere outside quotes/code blocks,
+    // including markdown bullets/bold (`**Tool:**`, `- Tool:`) and no-paren `Tool: listSkills`.
+    const explicitToolRe = /(?:^|[\n\s*`>-])(?:Tool|工具)[:：][ \t]*[*_`]*([\w.:-]+)(?:[ \t]*(\()|[ \t]*(?:\n|$|[*_`]))/gi;
+    let explicitMatch;
+    while ((explicitMatch = explicitToolRe.exec(stripped))) {
+        const tool = registry.get(String(explicitMatch[1] || '').toLowerCase());
+        if (!tool) continue;
+        const lineStart = stripped.lastIndexOf('\n', explicitMatch.index) + 1;
+        const before = stripped.slice(lineStart, explicitMatch.index);
+        if (hasUnclosedInlineQuote(before)) continue;
+        if (!explicitMatch[2]) {
+            return { detected: true, toolName: tool.name, reason: 'malformed_tool_call' };
+        }
+        let depth = 1, quote = '', escaped = false, pos = explicitToolRe.lastIndex;
+        for (; pos < stripped.length; pos++) {
+            const ch = stripped[pos];
+            if (quote) {
+                if (escaped) { escaped = false; continue; }
+                if (ch === '\\') { escaped = true; continue; }
+                if (ch === quote) quote = '';
+            } else if (ch === '"' || ch === "'") quote = ch;
+            else if (ch === '(') depth += 1;
+            else if (ch === ')' && --depth === 0) break;
+        }
+        return { detected: true, toolName: tool.name, reason: depth > 0 ? 'unclosed_tool_call' : 'malformed_tool_call' };
+    }
+
+    // Check bare `registeredName(` at the start of any line (even after prose).
+    const bareCallRe = /(?:^|\n)[ \t]*(?:[-*+][ \t]+)?[*_`]*([\w.:-]+)\s*\(/gi;
+    let match;
+    while ((match = bareCallRe.exec(stripped))) {
+        const tool = registry.get(String(match[1] || '').toLowerCase());
+        if (!tool) continue;
+
+        const openIndex = bareCallRe.lastIndex;
+        let depth = 1, quote = '', escaped = false, pos = openIndex;
+        for (; pos < stripped.length; pos++) {
+            const ch = stripped[pos];
+            if (quote) {
+                if (escaped) { escaped = false; continue; }
+                if (ch === '\\') { escaped = true; continue; }
+                if (ch === quote) quote = '';
+            } else if (ch === '"' || ch === "'") {
+                quote = ch;
+            } else if (ch === '(') {
+                depth += 1;
+            } else if (ch === ')' && --depth === 0) {
+                break;
+            }
+        }
+
+        if (depth > 0) {
+            return { detected: true, toolName: tool.name, reason: 'unclosed_bare_tool_call' };
+        }
+
+        const afterClose = stripped.slice(pos + 1).trim();
+        const restOfLine = stripped.slice(pos + 1).split(/\r?\n/, 1)[0].trim().replace(/[*_`]+$/g, '').trim();
+        const inside = stripped.slice(openIndex, pos);
+        const insideTrimmed = inside.trim();
+        const isAtStart = !stripped.slice(0, match.index).replace(/(?:Thought|思考)[:：][\s\S]*/i, '').trim();
+        const hasMarkupInside = /<(?:arg_value|parameter)\b/i.test(inside);
+        const endsLineCleanly = !restOfLine || restOfLine === ';';
+        const looksLikeCallArgs = insideTrimmed === ''
+            || /^["'{[]/.test(insideTrimmed)
+            || inside.includes('\n')
+            || (tool.params.length > 0 && new RegExp(`^(?:${tool.params.map(p => p.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|')})\\s*[:=]`, 'i').test(insideTrimmed));
+        const prevLine = stripped.slice(0, match.index).split(/\r?\n/).pop() || '';
+        const looksLikeExampleLabel = /(?:example|for instance|e\.g\.|示例|比如|例如)\s*[:：]?\s*$/i.test(prevLine);
+
+        if (hasMarkupInside || (endsLineCleanly && looksLikeCallArgs && (!looksLikeExampleLabel || isAtStart || !afterClose))) {
+            return { detected: true, toolName: tool.name, reason: 'bare_tool_call' };
+        }
+    }
+
+    // If the entire non-thought output is ONLY a fenced code block (or inline code) containing tool syntax
+    // with zero conversational prose outside it, treat it as a leaked tool call rather than a reply.
+    if (!trimmed && rawWithoutThink) {
+        const unfenced = rawWithoutThink
+            .replace(/^(?:`{3,}|~{3,})[^\n]*\r?\n?/, '')
+            .replace(/\r?\n?(?:`{3,}|~{3,})\s*$/, '')
+            .replace(/^`+|`+$/g, '')
+            .trim();
+        if (unfenced && (
+            parseToolCalls(unfenced, registry).length > 0
+            || detectMalformedToolCall(unfenced, registry).detected
+        )) {
+            return { detected: true, toolName: '', reason: 'fenced_tool_call' };
+        }
+    }
+
+    return { detected: false, toolName: '', reason: '' };
+}
+
+// Remove leaked/malformed tool call syntax from visible prose so error messages or
+// prefaces never dump raw Tool:/terminal(...)/DSML commands to the user.
+function stripLeakedToolSyntax(text, registry) {
+    let cleaned = parseModelToolMarkup(String(text || '')).text;
+    cleaned = cleaned.replace(/<\s*(?:\||｜)\s*tool(?:▁|_|\s)*[^>]*>[\s\S]*$/i, '');
+    const consumeBalancedTail = (lines, startLine, openCh, closeCh, startCol) => {
+        let depth = 0, quote = '', escaped = false;
+        for (let lineIdx = startLine; lineIdx < lines.length; lineIdx++) {
+            const line = lines[lineIdx];
+            const colFrom = lineIdx === startLine ? startCol : 0;
+            for (let col = colFrom; col < line.length; col++) {
+                const ch = line[col];
+                if (quote) {
+                    if (escaped) { escaped = false; continue; }
+                    if (ch === '\\') { escaped = true; continue; }
+                    if (ch === quote) quote = '';
+                } else if (ch === '"' || ch === "'") {
+                    quote = ch;
+                } else if (ch === openCh) {
+                    depth += 1;
+                } else if (ch === closeCh && --depth === 0) {
+                    return { balanced: true, endLine: lineIdx, afterCol: col + 1 };
+                }
+            }
+        }
+        return { balanced: false, endLine: lines.length - 1, afterCol: lines[lines.length - 1].length };
+    };
+    const lines = cleaned.split(/\r?\n/);
+    const kept = [];
+    let inFence = false, fenceChar = '', fenceLen = 0;
+    for (let i = 0; i < lines.length; i++) {
+        const line = lines[i];
+        const fenceMatch = /^[ \t]*(`{3,}|~{3,})/.exec(line);
+        if (fenceMatch) {
+            const ch = fenceMatch[1][0], len = fenceMatch[1].length;
+            if (!inFence) { inFence = true; fenceChar = ch; fenceLen = len; }
+            else if (ch === fenceChar && len >= fenceLen && /^[ \t]*$/.test(line.slice(fenceMatch[0].length))) { inFence = false; }
+            kept.push(line);
+            continue;
+        }
+        if (inFence) {
+            kept.push(line);
+            continue;
+        }
+        const toolHeader = /^[ \t]*(?:(?:[-*+]|\d+\.)[ \t]+)?[*_`]*\s*(?:Tool|工具)[*_`]*[:：][*_`]*/i.exec(line);
+        if (toolHeader) {
+            const after = line.slice(toolHeader[0].length);
+            const openParenOffset = after.search(/[\w.:-]+\s*\(/);
+            if (openParenOffset >= 0) {
+                const parenCol = toolHeader[0].length + line.slice(toolHeader[0].length).indexOf('(', openParenOffset);
+                const res = consumeBalancedTail(lines, i, '(', ')', parenCol);
+                if (!res.balanced) break;
+                i = res.endLine;
+                const trailing = lines[i].slice(res.afterCol).trim();
+                if (trailing) kept.push(trailing);
+                continue;
+            }
+            continue;
+        }
+        if (registry && typeof registry.get === 'function') {
+            const bare = /^[ \t]*(?:[-*+][ \t]+)?[*_`]*([\w.:-]+)\s*\(/.exec(line);
+            if (bare && registry.get(bare[1].toLowerCase())) {
+                const parenCol = line.indexOf('(', bare[0].length - 1);
+                const res = consumeBalancedTail(lines, i, '(', ')', parenCol);
+                if (!res.balanced) break;
+                i = res.endLine;
+                const trailing = lines[i].slice(res.afterCol).trim();
+                if (trailing) kept.push(trailing);
+                continue;
+            }
+            const jsonTool = /^[ \t]*\{\s*"(?:name|tool|function)"\s*:/.exec(line);
+            if (jsonTool) {
+                const braceCol = line.indexOf('{');
+                const res = consumeBalancedTail(lines, i, '{', '}', braceCol);
+                if (!res.balanced) break;
+                i = res.endLine;
+                const trailing = lines[i].slice(res.afterCol).trim();
+                if (trailing) kept.push(trailing);
+                continue;
+            }
+        }
+        kept.push(line);
+    }
+    return kept.join('\n').replace(/\n{3,}/g, '\n\n').trim();
 }
 
 function parseMcpArguments(args, tool) {
@@ -357,4 +886,14 @@ function parseMcpArguments(args, tool) {
     return result;
 }
 
-module.exports = { createToolRegistry, renderToolCatalog, parseToolCalls, parseMcpArguments, normalizeRespondText };
+module.exports = {
+    createToolRegistry,
+    renderToolCatalog,
+    parseToolCalls,
+    parseMcpArguments,
+    normalizeRespondText,
+    formatToolCallForHistory,
+    stripParsedToolCalls,
+    detectMalformedToolCall,
+    stripLeakedToolSyntax,
+};

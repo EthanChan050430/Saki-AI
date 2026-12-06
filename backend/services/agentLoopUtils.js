@@ -169,8 +169,11 @@ function parseProviderFrame(text) {
 /** Read stream error payloads so axios stream 400/500 responses retain provider error messages. */
 async function hydrateAxiosStreamError(error) {
     const stream = error?.response?.data;
-    if (!stream || typeof stream.on !== 'function' || stream.readableEnded) return error;
+    if (!stream || typeof stream.on !== 'function' || stream.readableEnded || stream.destroyed) return error;
+    let timer = null;
     try {
+        timer = setTimeout(() => { stream.destroy?.(); }, 3000);
+        timer.unref?.();
         const chunks = [];
         let total = 0;
         for await (const chunk of stream) {
@@ -195,6 +198,9 @@ async function hydrateAxiosStreamError(error) {
         }
     } catch {
         // Best-effort extraction; keep original axios error.
+    } finally {
+        if (timer) clearTimeout(timer);
+        stream.destroy?.();
     }
     return error;
 }
